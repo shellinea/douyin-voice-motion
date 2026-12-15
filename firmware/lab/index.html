@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小播 · 口型调试台</title>
+<style>
+*{box-sizing:border-box}body{font:15px/1.65 "Microsoft YaHei",sans-serif;background:#f3f6f6;color:#173033;margin:0}
+main{width:min(900px,94%);margin:5vh auto}header,.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:26px;letter-spacing:.04em;margin:0}b{color:#00776d}small,p{font-size:13px;color:#50696a;margin:6px 0}
+section{border:1px solid #dce7e6;border-radius:18px;background:white;padding:24px;margin-top:16px}h2{font-size:17px;margin:0 0 12px}
+textarea,select{font:inherit;color:inherit;padding:12px;border-radius:10px;border:1px solid #bacecb;width:100%;resize:vertical;background:#f9fbfb}
+button,label{cursor:pointer;display:inline-block;font:inherit;font-weight:600;border:0;border-radius:9px;padding:10px 15px;background:#e6f3ef;color:#05655d}
+button.main{background:#00796c;color:white}button:disabled{color:#627879;background:#e6ebeb;cursor:not-allowed}
+button:not(:disabled):hover,label:hover{filter:brightness(.93)}audio{width:min(440px,100%);height:42px}
+#presets button{font-size:13px;font-weight:400;padding:6px 10px;margin:0 6px 10px 0}
+#state{padding:6px 14px;border-radius:20px;background:#e0ebed}#prompt{color:#925110;font-size:14px;min-height:24px}
+#text{overflow-wrap:anywhere;white-space:pre-wrap;margin:12px 0;color:#253839}.hash{font:13px Consolas,monospace;color:#557475}
+</style>
+<main>
+<header><div><b>小播 / V2 LAB</b><h1>口型调试台</h1></div><span id="state">连接中…</span></header>
+<p>要观察现场提问，请直接和机器人对话。这里的文字输入走独立测试队列，不经过麦克风和语音识别。</p>
+<section>
+<h2>01　准备测试句</h2>
+<div id="presets"></div>
+<textarea id="input" maxlength="200" rows="3">大家好，我是小播。欢迎来到我的直播间，今天很高兴认识大家。</textarea>
+<p>点击生成后，文字和设备标识会通过现有 AIHA 云接口发送（HTTP），请勿输入敏感内容。生成后不会自动播出。</p>
+<div class="bar"><div><button class="main" id="read">原文朗读 · 生成</button> <button id="ask">模型回复 · 生成</button></div>
+<label for="file">导入本地 MP3</label><input id="file" type="file" accept=".mp3" hidden></div>
+</section>
+<section>
+<div class="bar"><h2>02　试听与复播</h2><span class="hash" id="hash"></span></div>
+<select id="clips" aria-label="样本列表"></select>
+<div id="text"></div>
+<div class="bar"><audio controls id="preview" preload="none"></audio><button id="play" class="main" disabled>让机器人播放</button></div>
+<p>播放同一条样本不重新合成。保留 SHA-256 相同的 MP3，便于逐版对照。人工对话优先。</p>
+</section>
+<p role="status" id="prompt"></p>
+<small>样本保存在 build-lab-data/clips。支持 16 kHz 单声道 MP3，最大 4 MiB。关闭调试程序请在启动窗口按 Ctrl+C。</small>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const modes={read:'朗读',ask:'模型',file:'文件'};
+const labels={READY:'待领取',LEASED:'已派发',PLAYING:'播放中',PLAYED:'播放完成',INTERRUPTED:'被打断',FAILED:'失败',UNCERTAIN:'状态待确认'};
+const tests={'数字停顿':'一。二。三。四。五。六。七。八。九。十。','重复音节':'爸爸爸爸爸爸。妈妈妈妈妈妈。哈哈哈哈哈哈。','连续长句':'未来我们还将推出个性化定制服务。关于一个叫小播的机器人。','短词对照':'开心。惊讶。委屈。'};
+for(const [key,val] of Object.entries(tests)){
+ const b=document.createElement('button'); b.textContent=key;b.onclick=()=>$('input').value=val;$('presets').append(b);
+}
+let data={}, pending=false;
+async function call(path,body){
+ const res=await fetch('/'+path,{headers:{'X-Lab':'__NONCE__'},method:body?'POST':'GET',body});
+ const obj=await res.json();
+ if(!res.ok) throw Error(obj.error||'请求失败');
+ return obj;
+}
+function show(){
+ const item=data.clips?.find(x=>x.id===$('clips').value);
+ if(item){
+  $('preview').src='/clip/'+item.id;
+  $('text').textContent=item.text;
+  $('hash').textContent='SHA256 · '+item.id.slice(0,16);
+ }else $('text').textContent='暂无音频，请先生成或导入一条样本。';
+}
+$('clips').onchange=show;
+function update(){
+ $('read').disabled=$('ask').disabled=pending||!data.online;
+ $('play').disabled=pending||!data.ready||!$('clips').value;
+ $('state').textContent=(!data.online?'设备离线':data.busy?'人工对话中':data.ready?'设备空闲':'设备忙')+(data.task?' · '+(labels[data.task]||data.task):'');
+}
+async function refresh(id){
+ const next=await call('state');
+ if(id||!data.clips||next.clips[0]?.created!==data.clips[0]?.created){
+  const sel=$('clips'),keep=id||sel.value;
+  sel.replaceChildren(...next.clips.map(x=>new Option(modes[x.mode]+' · '+x.id.slice(0,8)+' · '+x.text.slice(0,55),x.id)));
+  if(keep)sel.value=keep;
+  data=next;show();
+ }
+ data=next;update();
+}
+async function act(mode,file){
+ if(pending)return;
+ pending=true;update();$('prompt').textContent=mode==='play'?'正在派发…':'正在准备音频…';
+ try{
+  if(mode==='play')$('preview').pause();
+  const r=await call(mode,file||JSON.stringify({id:$('clips').value,text:$('input').value}));
+  await refresh(r.id);
+  $('prompt').textContent=r.task?'已提交，请观察右上角设备回执。':'已保存。请先在电脑试听，确认后点击“让机器人播放”。';
+ }catch(e){$('prompt').textContent=e.message}
+ finally{pending=false;update()}
+}
+for(const m of ['read','ask','play'])$(m).onclick=()=>act(m);
+$('file').onchange=e=>{const f=e.target.files[0];if(f)act('import',f);e.target.value=''};
+async function poll(){
+ try{if(!pending)await refresh()}catch{data={};update();$('state').textContent='调试台未连接'}
+ setTimeout(poll,1300)
+}
+poll();
+</script>
+</html>

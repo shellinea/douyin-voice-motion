@@ -30,7 +30,6 @@ typedef struct {
     } expression;
 
     struct {
-        bool first_call;             /* 第一次进入 */
         uint32_t servo2_last;        /* 2号舵机最后操作时间 */
         uint32_t servo5_last;        /* 5号舵机最后操作时间 */
         uint32_t servo2_interval;    /* 2号舵机操作间隔 */
@@ -276,12 +275,6 @@ static void motor_task(void* arg) {
             process_command(&cmd);  //处理命令  一个消息过来，只会执行一次 状态机已在函数内处理
         }
 
-        /* 如果当前状态不是说话状态，则设置第一次进入说话状态 */
-        if(motor_ctrl.current_state != MOTOR_STATE_PLAYER_ING) {
-            motor_ctrl.player.first_call = true;
-        }
-
-        
         /* 根据当前状态执行相应动作 */
         switch (motor_ctrl.current_state) {
             case MOTOR_STATE_PLAYER_ING:    /* 说话中（有声音输出） */
@@ -447,7 +440,7 @@ static void update_player_mode(void)
 {
     uint32_t now = xTaskGetTickCount();
 
-    /* 1号舵机说话节奏由播放 PCM 驱动，ServoCtrl 独占执行。 */
+    /* 1号舵机由播放 PCM 的张口、收小和静音闭合驱动，ServoCtrl 独占执行。 */
 
     /*--------- 3/4号舵机眼球控制 ---------*/
     if ((now - motor_ctrl.player.servo3_4_last) * portTICK_PERIOD_MS >= motor_ctrl.player.servo3_4_interval) 

@@ -1,4 +1,4 @@
-# Douyin Voice Motion · 开合调节V1
+# Douyin Voice Motion · 开合调节V2
 
 ESP32-S3 语音机器人：抖音直播调度、现场语音对话与舵机动作。此仓库为去标识化应用源码，不是可直接烧录的整机工程。
 

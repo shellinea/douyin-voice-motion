@@ -234,7 +234,13 @@ static play_result_t play_task(const cJSON *root, bool *started_out) {
     send_ack("started", NULL, false);
 
     const char *expression_name = valid_expression(expression);
-    if (!chat_manual_busy()) {
+#ifdef CONFIG_MOUTH_LAB
+    // Only lab tasks skip the initial expression; a manual conversation is unchanged.
+    const bool skip_pose = strncmp(s_lease.task_id, "lab-", 4) == 0;
+#else
+    const bool skip_pose = false;
+#endif
+    if (!skip_pose && !chat_manual_busy()) {
         ESP_LOGI(TAG, "expression %s for %s", expression_name, s_lease.task_id);
         qmsd_motor_set_expression(expression_name, 5000);
     }

@@ -209,6 +209,13 @@ void audio_http_chunk_mp3_cb(const char* url, uint8_t* data, uint32_t data_len, 
     static uint8_t raw_mp3_start = 0;
     if (__atomic_load_n(&g_manual_phase, __ATOMIC_ACQUIRE) >= MANUAL_RECOVERING) return;
 
+#ifdef CONFIG_MOUTH_LAB
+    // Numeric markers only. Do not log speech, text, URLs or audio payloads.
+    if (status == MP3_REQ_NEW_RAW || status == MP3_REQ_FRAME_FINISH || status == MP3_REQ_FINISH) {
+        ESP_LOGI("jaw_lab", "manual_raw=%s", status == MP3_REQ_NEW_RAW ? "start" :
+                 status == MP3_REQ_FRAME_FINISH ? "segment" : "end");
+    }
+#endif
     if (status == MP3_REQ_NEW) {
         raw_mp3_start = 0;
         audio_player_stop_speak();

@@ -214,7 +214,11 @@ static void servo_sequence_task(void* arg)
 {
     static Servo_ctl_t rev_msg = {0};
     uint32_t mouth_applied = 0;
-    int64_t mouth_step_us = 0;
+    int64_t mouth_ready_us = 0;
+#ifdef CONFIG_MOUTH_LAB
+    esp_log_level_set("jaw_lab", ESP_LOG_INFO);
+    uint32_t last_blocked = 0;
+#endif
     
     while (1) 
     {
@@ -252,23 +256,34 @@ static void servo_sequence_task(void* arg)
         }
 
         uint32_t revision;
-        bool open, urgent;
+        bool urgent;
+        mr_pose_t pose;
         const int64_t now_us = esp_timer_get_time();
-        const bool target = mouth_rhythm_target(now_us, &revision, &open, &urgent);
-        /* Explicit expression/power/stop commands keep priority on channel 1.
-         * When they release it, consume only the current speech target. */
+        const bool target = mouth_rhythm_target(now_us, &revision, &pose, &urgent);
         const bool explicit_mouth = servo_status[0].sequence.step_count ||
                                     servo_status[0].need_clear;
         if (explicit_mouth) {
-            if (open) mouth_applied = 0;   /* Resume live speech after the expression. */
-            else if (target) mouth_applied = revision;  /* Don't override a deliberate pose. */
+            // Explicit expressions and power actions retain ownership.
+            if (pose != MR_CLOSED) mouth_applied = 0;
+            else if (target) mouth_applied = revision;
+#ifdef CONFIG_MOUTH_LAB
+            if (target && last_blocked != revision) {
+                ESP_LOGI("jaw_lab", "blocked rev=%u pose=%d", (unsigned)revision, (int)pose);
+                last_blocked = revision;
+            }
+#endif
         } else if (target && revision != mouth_applied &&
-                   (urgent || !mouth_step_us || now_us - mouth_step_us >= 100000)) {
-            if (user_set_fade_with_time(ledc_channel[0].speed_mode, 0,
-                                        mouth_rhythm_pulse(open), 165,
+                   (urgent || now_us >= mouth_ready_us)) {
+            const int ms = mr_move_ms(pose);
+            const uint16_t pulse = mouth_rhythm_pulse(pose);
+            if (user_set_fade_with_time(ledc_channel[0].speed_mode, 0, pulse, ms,
                                         LEDC_FADE_NO_WAIT) == ESP_OK) {
                 mouth_applied = revision;
-                mouth_step_us = now_us;
+                mouth_ready_us = now_us + ms * 1000;
+#ifdef CONFIG_MOUTH_LAB
+                ESP_LOGI("jaw_lab", "t=%lld rev=%u pose=%d pulse=%u fade_ms=%d",
+                         (long long)now_us, (unsigned)revision, (int)pose, (unsigned)pulse, ms);
+#endif
             }
         }
 

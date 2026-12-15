@@ -3,6 +3,11 @@ menu "Live comment proof of concept"
         bool "Enable live comment playback"
         default n
 
+    config MOUTH_LAB
+        bool "Mouth lab: isolated test gateway, numeric serial diagnostics only"
+        depends on LIVE_COMMENT_ENABLE
+        default n
+
     config LIVE_COMMENT_GATEWAY_URL
         string "Gateway URL on LAN"
         depends on LIVE_COMMENT_ENABLE

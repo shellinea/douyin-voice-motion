@@ -52,11 +52,12 @@ static uint16_t get_hold_time_for_servo3_4(void)
 static const uint16_t SOUND_POSITIONS[] = {600, 700, 800, 900, 1000, 1070};
 enum { POS_COUNT = sizeof(SOUND_POSITIONS)/sizeof(*SOUND_POSITIONS) };
 
-/* Keep the original speaking amplitude range. Randomize only an open pose;
- * PCM determines when to move, never the target pulse. */
-uint16_t mouth_rhythm_pulse(bool open)
+/* Same six calibrated slots. Pick by pose, never map loudness to travel. */
+uint16_t mouth_rhythm_pulse(mr_pose_t pose)
 {
-    return open ? SOUND_POSITIONS[1 + rand() % (POS_COUNT - 1)] : SOUND_POSITIONS[0];
+    if (pose == MR_OPEN) return SOUND_POSITIONS[3 + rand() % (POS_COUNT - 3)];
+    if (pose == MR_RELAX) return SOUND_POSITIONS[1 + rand() % 2];
+    return SOUND_POSITIONS[0];
 }
 
 /**
