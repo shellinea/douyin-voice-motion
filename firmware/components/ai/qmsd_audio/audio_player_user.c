@@ -301,7 +301,10 @@ static void audio_mp3_steam_deinit(mp3_stream_t* stream) {
  * @return 写入的字节数
  */
 static int mp3_wr_cb(audio_element_handle_t el, char* buf, int len, TickType_t wait_time, void* ctx) {
-    return audio_hardware_data_write(buf, len);
+    audio_element_info_t info = {0};
+    bool sync_pcm = audio_element_getinfo(el, &info) == ESP_OK &&
+        info.sample_rates == 16000 && info.channels == 1 && info.bits == 16;
+    return audio_hardware_data_write(buf, len, sync_pcm);
 }
 
 /**

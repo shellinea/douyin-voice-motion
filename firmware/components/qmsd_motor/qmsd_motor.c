@@ -1,4 +1,6 @@
 #include "qmsd_motor.h"
+#include "mouth_rhythm.h"
+#include "esp_timer.h"
 #include <stdio.h>
 #include <string.h>
 #include "sdkconfig.h"
@@ -211,6 +213,8 @@ esp_err_t reset_servo_sequence(uint8_t servo_num)
 static void servo_sequence_task(void* arg) 
 {
     static Servo_ctl_t rev_msg = {0};
+    uint32_t mouth_applied = 0;
+    int64_t mouth_step_us = 0;
     
     while (1) 
     {
@@ -244,6 +248,27 @@ static void servo_sequence_task(void* arg)
 
             default:
                 break;
+            }
+        }
+
+        uint32_t revision;
+        bool open, urgent;
+        const int64_t now_us = esp_timer_get_time();
+        const bool target = mouth_rhythm_target(now_us, &revision, &open, &urgent);
+        /* Explicit expression/power/stop commands keep priority on channel 1.
+         * When they release it, consume only the current speech target. */
+        const bool explicit_mouth = servo_status[0].sequence.step_count ||
+                                    servo_status[0].need_clear;
+        if (explicit_mouth) {
+            if (open) mouth_applied = 0;   /* Resume live speech after the expression. */
+            else if (target) mouth_applied = revision;  /* Don't override a deliberate pose. */
+        } else if (target && revision != mouth_applied &&
+                   (urgent || !mouth_step_us || now_us - mouth_step_us >= 100000)) {
+            if (user_set_fade_with_time(ledc_channel[0].speed_mode, 0,
+                                        mouth_rhythm_pulse(open), 165,
+                                        LEDC_FADE_NO_WAIT) == ESP_OK) {
+                mouth_applied = revision;
+                mouth_step_us = now_us;
             }
         }
 

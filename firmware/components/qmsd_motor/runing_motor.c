@@ -447,14 +447,7 @@ static void update_player_mode(void)
 {
     uint32_t now = xTaskGetTickCount();
 
-    /* 1号舵机控制 */
-    if (motor_ctrl.player.first_call) {
-        servo1_sound_active_mode(true);
-        servo1_sound_active_mode(false);
-        motor_ctrl.player.first_call = false;
-    } else {
-        servo1_sound_active_mode(false);
-    }
+    /* 1号舵机说话节奏由播放 PCM 驱动，ServoCtrl 独占执行。 */
 
     /*--------- 3/4号舵机眼球控制 ---------*/
     if ((now - motor_ctrl.player.servo3_4_last) * portTICK_PERIOD_MS >= motor_ctrl.player.servo3_4_interval) 

@@ -1,4 +1,4 @@
-set(requires "driver")
+set(requires driver esp_timer)
 set(QMSD_MOTOR_INCLUDE_DIRS ".")
 
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/include")

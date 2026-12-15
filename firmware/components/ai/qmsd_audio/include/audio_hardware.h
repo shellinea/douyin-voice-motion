@@ -9,7 +9,7 @@ typedef void (*audio_hardware_d1306_ota_cb_t)(bool is_ota_start);
 
 void audio_hardware_init(void);
 
-int audio_hardware_data_write(char *data, int len);
+int audio_hardware_data_write(char *data, int len, bool sync_pcm);
 
 int audio_hardware_data_read(char *data, int len);
 

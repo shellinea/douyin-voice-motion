@@ -4,5 +4,5 @@ idf_component_register(
     SRC_DIRS .
     INCLUDE_DIRS include
     REQUIRES ${requires}
-    PRIV_REQUIRES main
+    PRIV_REQUIRES main qmsd_motor esp_timer
 )

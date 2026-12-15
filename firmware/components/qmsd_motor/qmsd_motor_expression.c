@@ -1,4 +1,5 @@
 #include "qmsd_motor.h"
+#include "mouth_rhythm.h"
 #include "stdbool.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -50,6 +51,13 @@ static uint16_t get_hold_time_for_servo3_4(void)
 // 全局定义（避免重复计算）
 static const uint16_t SOUND_POSITIONS[] = {600, 700, 800, 900, 1000, 1070};
 enum { POS_COUNT = sizeof(SOUND_POSITIONS)/sizeof(*SOUND_POSITIONS) };
+
+/* Keep the original speaking amplitude range. Randomize only an open pose;
+ * PCM determines when to move, never the target pulse. */
+uint16_t mouth_rhythm_pulse(bool open)
+{
+    return open ? SOUND_POSITIONS[1 + rand() % (POS_COUNT - 1)] : SOUND_POSITIONS[0];
+}
 
 /**
  * @brief 获取声音模式加权随机脉冲值（基于 SOUND_POSITIONS）
