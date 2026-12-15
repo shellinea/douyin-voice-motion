@@ -1,0 +1,454 @@
+#include "qmsd_motor.h"
+#include <stdio.h>
+#include <string.h>
+#include "sdkconfig.h"
+#include "esp_log.h"
+#include "runing_motor.h"
+#include <limits.h>
+
+static const char* TAG = "MOTOR";
+static uint32_t calculate_duty(uint32_t pulseWidth_us);
+
+static QueueHandle_t servo_ctl_queue = NULL;
+static TaskHandle_t servo_task_handle = NULL;
+
+static ledc_channel_config_t ledc_channel[LEDC_PWM_NUMS] = {0};
+static DRAM_ATTR Servo_status_t servo_status[LEDC_PWM_NUMS];    //舵机状态结构体
+static DRAM_ATTR volatile uint32_t fade_end_count[LEDC_PWM_NUMS];
+
+Step_t expression_init[] = {
+    {1100, 180, 0, "expression_reset"}, 
+    {1100, 200, 0, "expression_reset"}, 
+    {1500, 300, 0, "expression_reset"}, 
+    {1500, 300, 0, "expression_reset"}, 
+    {1500, 200, 0, "expression_reset"}, 
+};
+
+bool motor_initialized = false;
+
+static bool IRAM_ATTR ledc_fade_end_cb(const ledc_cb_param_t *param, void *user_arg)
+{
+    (void)user_arg;
+    if (!param || param->event != LEDC_FADE_END_EVT) {
+        return false;
+    }
+    if (param->channel < LEDC_PWM_NUMS) {
+        if (servo_task_handle) {
+            BaseType_t hpw = pdFALSE;
+            xTaskNotifyFromISR(servo_task_handle, 1UL << param->channel, eSetBits, &hpw);
+            if (hpw) {
+                portYIELD_FROM_ISR();
+            }
+        }
+    }
+    return false;
+}
+
+void init_ledc_channels(void)
+{
+    ledc_channel[0].channel        = LEDC_CHANNEL_0;
+    ledc_channel[0].duty           = calculate_duty(1100);
+    ledc_channel[0].gpio_num       = LEDC_GPIO_PWM1;
+    ledc_channel[0].speed_mode     = LEDC_LOW_SPEED_MODE; 
+    ledc_channel[0].intr_type      = LEDC_INTR_FADE_END;
+    ledc_channel[0].hpoint         = 0;
+    ledc_channel[0].timer_sel      = LEDC_TIMER_0;
+    ledc_channel[0].flags.output_invert = 0;
+
+    ledc_channel[1].channel        = LEDC_CHANNEL_1;
+    ledc_channel[1].duty           = calculate_duty(1100);
+    ledc_channel[1].gpio_num       = LEDC_GPIO_PWM2;
+    ledc_channel[1].speed_mode     = LEDC_LOW_SPEED_MODE; 
+    ledc_channel[1].intr_type      = LEDC_INTR_FADE_END;
+    ledc_channel[1].hpoint         = 0;
+    ledc_channel[1].timer_sel      = LEDC_TIMER_0;
+    ledc_channel[1].flags.output_invert = 0;
+
+    ledc_channel[2].channel        = LEDC_CHANNEL_2;
+    ledc_channel[2].duty           = calculate_duty(1500);
+    ledc_channel[2].gpio_num       = LEDC_GPIO_PWM3;
+    ledc_channel[2].speed_mode     = LEDC_LOW_SPEED_MODE; 
+    ledc_channel[2].intr_type      = LEDC_INTR_FADE_END;
+    ledc_channel[2].hpoint         = 0;
+    ledc_channel[2].timer_sel      = LEDC_TIMER_0;
+    ledc_channel[2].flags.output_invert = 0;
+
+
+    ledc_channel[3].channel        = LEDC_CHANNEL_3;
+    ledc_channel[3].duty           = calculate_duty(1500);
+    ledc_channel[3].gpio_num       = LEDC_GPIO_PWM4;
+    ledc_channel[3].speed_mode     = LEDC_LOW_SPEED_MODE; 
+    ledc_channel[3].intr_type      = LEDC_INTR_FADE_END;
+    ledc_channel[3].hpoint         = 0;
+    ledc_channel[3].timer_sel      = LEDC_TIMER_0;
+    ledc_channel[3].flags.output_invert = 0;
+
+    ledc_channel[4].channel        = LEDC_CHANNEL_4;
+    ledc_channel[4].duty           = calculate_duty(1500);
+    ledc_channel[4].gpio_num       = LEDC_GPIO_PWM5;
+    ledc_channel[4].speed_mode     = LEDC_LOW_SPEED_MODE; 
+    ledc_channel[4].intr_type      = LEDC_INTR_FADE_END;
+    ledc_channel[4].hpoint         = 0;
+    ledc_channel[4].timer_sel      = LEDC_TIMER_0;
+    ledc_channel[4].flags.output_invert = 0;
+
+    printf("init_ledc_channels\n");
+}
+
+
+esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t step_count,
+                             uint8_t start_step, bool reverse, uint8_t loops) 
+{
+    ESP_LOGI(TAG, "start_servo_sequence: [%d]", __LINE__);
+
+    // 参数有效性检查
+    if (servo_num < 1 || servo_num > LEDC_PWM_NUMS) {
+        ESP_LOGE(TAG, "Invalid servo_num: %d", servo_num);
+        return ESP_ERR_INVALID_ARG;
+    }
+    // 添加步骤数校验
+    if (step_count == 0 || step_count > 10) 
+    {
+        ESP_LOGE(TAG, "Invalid step_count: %d", step_count);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // 安全初始化序列
+    ServoSequence_t new_seq = {0};
+    new_seq.servo_num = servo_num;
+    new_seq.step_count = step_count;
+    new_seq.reverse_loop = reverse;
+    new_seq.loop_times = loops;
+    new_seq.current_step = (start_step < step_count) ? start_step : 0;
+    new_seq.direction = 1;
+    new_seq.cycle_counter = 0;
+
+    // 复制步骤并验证
+    if (steps && step_count > 0) 
+    {
+        memcpy(new_seq.steps, steps, sizeof(Step_t) * step_count);
+    }
+
+    Servo_ctl_t send_msg;
+    send_msg.servo_type = SERVO_TYPE_CTL;
+    memcpy(&send_msg.sequence, &new_seq, sizeof(ServoSequence_t));
+
+    if(pdTRUE != xQueueSend(servo_ctl_queue, &send_msg, 500 / portTICK_PERIOD_MS))
+    {
+        ESP_LOGE(TAG, "servo_ctl_queue send failed: %d, %s", __LINE__, __func__);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t stop_servo_sequence(uint8_t servo_num) 
+{
+    ESP_LOGI(TAG, "stop_servo_sequence: [%d]", __LINE__);
+
+    // 参数有效性检查
+    if (servo_num < 1 || servo_num > LEDC_PWM_NUMS) {
+        ESP_LOGE(TAG, "Invalid servo_num: %d", servo_num);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // 安全初始化序列
+    ServoSequence_t new_seq = {0};
+    new_seq.servo_num = servo_num;
+
+    Servo_ctl_t send_msg;
+    send_msg.servo_type = SERVO_TYPE_STOP;
+    memcpy(&send_msg.sequence, &new_seq, sizeof(ServoSequence_t));
+
+    if(pdTRUE != xQueueSend(servo_ctl_queue, &send_msg, 500 / portTICK_PERIOD_MS))
+    {
+        ESP_LOGE(TAG, "servo_ctl_queue send failed: %d, %s", __LINE__, __func__);
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
+}
+
+//复位某个舵机 1~5
+esp_err_t reset_servo_sequence(uint8_t servo_num) 
+{
+    ESP_LOGI(TAG, "reset_servo_sequence: [%d]", __LINE__);
+    ESP_LOGI(TAG, "servo_num: [%d]", servo_num);
+
+    // 参数有效性检查
+    if (servo_num < 1 || servo_num > LEDC_PWM_NUMS) {
+        ESP_LOGE(TAG, "Invalid servo_num: %d", servo_num);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // 安全初始化序列
+    ServoSequence_t new_seq = {0};
+    new_seq.servo_num = servo_num;
+    new_seq.step_count = 1;
+    new_seq.reverse_loop = false;
+    new_seq.loop_times = 1;
+    new_seq.current_step = 0;
+    new_seq.direction = 1;
+    new_seq.cycle_counter = 0;
+    
+    memcpy(new_seq.steps, &(expression_init[servo_num-1]), sizeof(Step_t));
+
+
+    Servo_ctl_t send_msg = {0};
+    send_msg.servo_type = SERVO_TYPE_CTL;
+    memcpy(&send_msg.sequence, &new_seq, sizeof(ServoSequence_t));
+
+    
+    if(pdTRUE != xQueueSend(servo_ctl_queue, &send_msg, 500 / portTICK_PERIOD_MS))
+    {
+        ESP_LOGE(TAG, "servo_ctl_queue send failed: %d, %s", __LINE__, __func__);
+    }
+
+    return ESP_OK;
+}
+
+
+static void servo_sequence_task(void* arg) 
+{
+    static Servo_ctl_t rev_msg = {0};
+    
+    while (1) 
+    {
+        uint32_t pending = 0;
+        if (xTaskNotifyWait(0, UINT32_MAX, &pending, 0) == pdTRUE) {
+            for (int i = 0; i < LEDC_PWM_NUMS; i++) {
+                if (pending & (1UL << i)) {
+                    servo_status[i].fade_active = false;
+                    fade_end_count[i]++;
+                }
+            }
+        }
+        // 处理队列消息
+        if (xQueueReceive(servo_ctl_queue, &rev_msg, 0) == pdTRUE) 
+        {
+            ServoSequence_t* seq = &rev_msg.sequence;
+            uint8_t servo_num = seq->servo_num;         // 舵机编号（1~5）
+            uint8_t ch_index = servo_num - 1;
+            Servo_status_t* status = &servo_status[ch_index];
+
+            switch (rev_msg.servo_type)
+            {
+            case SERVO_TYPE_STOP:
+                status->need_clear = true;
+                break;
+
+            case SERVO_TYPE_RESET:
+            case SERVO_TYPE_CTL:
+                memcpy(&status->sequence, &rev_msg.sequence, sizeof(ServoSequence_t));
+                break;
+
+            default:
+                break;
+            }
+        }
+
+        // 遍历所有舵机通道
+        for (int i = 0; i < LEDC_PWM_NUMS; i++) 
+        {
+            // 获取当前舵机状态指针
+            Servo_status_t* status = &servo_status[i];
+            ServoSequence_t* seq = &status->sequence;
+            uint8_t servo_num = i + 1;         // 舵机编号（1~5）
+            uint8_t ch_index = servo_num - 1;
+
+            if (status->need_clear) 
+            {
+                printf("need_clear\n");
+                status->is_busy = false;
+                status->need_clear = false;
+                memset(&status->sequence, 0, sizeof(ServoSequence_t));
+                
+                if (status->fade_active) {
+                    ledc_fade_stop(ledc_channel[ch_index].speed_mode, ch_index);
+                    status->fade_active = false;
+                }
+                ledc_stop(ledc_channel[ch_index].speed_mode, ch_index, 0); // 二次确认硬件停止
+                status->just_stopped = true;
+                continue;
+            }
+
+            // Phase 1: 检查是否有有效动作序列
+            if (seq->step_count == 0) 
+            {
+                continue;
+            }
+            
+            // Phase 2: 步骤状态管理
+            Step_t* step = &(seq->steps[seq->current_step]);
+            
+            //处理步骤转换
+            if (!seq->is_transitioning) 
+            {
+                ESP_LOGI(TAG, "step->target_pulse:%d", step->target_pulse);
+                if (user_set_fade_with_time(ledc_channel[ch_index].speed_mode, ch_index,
+                                            step->target_pulse, step->transition_time,
+                                            LEDC_FADE_NO_WAIT) == ESP_OK) {
+                    seq->is_transitioning = true;
+                    seq->step_start_tick = xTaskGetTickCount();
+                    status->is_busy = true;
+                }else {
+                    ESP_LOGE(TAG, "Servo%d fade failed", servo_num);
+                }
+            }
+
+            // 检查步骤完成
+            uint32_t elapsed = xTaskGetTickCount() - seq->step_start_tick;
+            uint32_t wait_time = pdMS_TO_TICKS(step->transition_time + step->hold_time);
+
+            if (elapsed >= wait_time) 
+            {
+                status->is_busy = false;
+                seq->is_transitioning = false;
+
+                // 更新步骤索引
+                int new_step = seq->current_step + seq->direction;
+                // 边界处理
+                if (new_step >= seq->step_count || new_step < 0) 
+                {
+                    if (seq->reverse_loop) 
+                    {
+                        // 反向循环：反转方向并计算新位置
+                        seq->direction *= -1;
+                        new_step = seq->current_step + seq->direction;
+                        new_step = (new_step < 0) ? 0 : (new_step >= seq->step_count) ? seq->step_count-1 : new_step;
+                        // 完整周期计数（两次越界=1周期）
+                        if ((++seq->cycle_counter % 2) == 0 && seq->loop_times > 0) 
+                        {
+                            if (--seq->loop_times == 0) 
+                            {
+                                memset(seq, 0, sizeof(ServoSequence_t));
+                                continue;
+                            }
+                        }
+                    } 
+                    else 
+                    {
+                        // 正向循环：重置到起点
+                        new_step = (seq->direction > 0) ? 0 : (seq->step_count - 1);
+                        if (seq->loop_times > 0) 
+                        {
+                            if (--seq->loop_times == 0) 
+                            {
+                                memset(seq, 0, sizeof(ServoSequence_t));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                
+                // 限制索引范围
+                seq->current_step = (new_step >= seq->step_count) ? seq->step_count -1 : 
+                                                                    (new_step < 0) ? 0 : new_step;
+            }
+        }
+
+        // 精确周期控制（10ms调度周期）
+        vTaskDelay(10 / portTICK_PERIOD_MS);
+    }
+}
+
+static uint32_t calculate_duty(uint32_t pulseWidth_us)
+{
+    // 计算占空比数值（扩大分子避免除法截断）
+    uint64_t numerator = (uint64_t)pulseWidth_us * LEDC_FREQUENCY * ((1 << LEDC_TIMER_13_BIT)-1);
+    uint32_t duty = (uint32_t)(numerator / 1e6);
+    
+    // printf("duty = %lu\n", duty);
+    // 限制范围（0~8191）
+    return (duty > 8191) ? 8191 : duty;
+
+}
+
+
+esp_err_t user_set_fade_with_time(ledc_mode_t speed_mode, ledc_channel_t channel, 
+    uint32_t pulseWidth, int max_fade_time_ms,
+    ledc_fade_mode_t fade_mode)
+{
+    uint32_t fade_duty = calculate_duty(pulseWidth);
+
+    // 检查应用层的fade状态，避免重复调用ledc_fade_stop
+    Servo_status_t* status = &servo_status[channel];
+    
+    if (status->fade_active && !status->just_stopped) {
+        // fade正在激活且没有刚刚停止过，需要先停止
+        ledc_fade_stop(speed_mode, channel);
+    }
+    
+    // 设置新的fade
+    if(ESP_OK != ledc_set_fade_with_time(speed_mode, channel, fade_duty, max_fade_time_ms))
+        return ESP_FAIL;
+        
+    if(ESP_OK != ledc_fade_start(speed_mode, channel, fade_mode))
+        return ESP_FAIL;
+
+    // 更新状态
+    status->fade_active = true;
+    status->just_stopped = false;
+
+    return ESP_OK;
+}
+
+void qmsd_motor_init(void)
+{
+    if (motor_initialized) {
+        ESP_LOGW(TAG, "Motor already initialized, skipping");
+        return;
+    }
+    
+    ESP_LOGI(TAG, "qmsd_motor_init");
+    esp_log_level_set(TAG, ESP_LOG_ERROR);
+
+    servo_ctl_queue = xQueueCreate(32, sizeof(Servo_ctl_t));
+    if(!servo_ctl_queue)
+    {
+        ESP_LOGE(TAG, "not enough memory: %d, %s", __LINE__, __func__);
+        return;
+    }
+    init_ledc_channels();
+    // 1. 配置定时器
+    ledc_timer_config_t timer_cfg = {
+        .speed_mode       = LEDC_LOW_SPEED_MODE,
+        .timer_num        = LEDC_TIMER_0,
+        .duty_resolution  = LEDC_TIMER_13_BIT,
+        .freq_hz          = LEDC_FREQUENCY,       //频率 f
+        .clk_cfg          = LEDC_AUTO_CLK
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_cfg));
+
+    // Set LED Controller with previously prepared configuration
+    for (int ch = 0; ch < LEDC_PWM_NUMS; ch++) {
+        ESP_ERROR_CHECK(ledc_channel_config(&ledc_channel[ch]));
+    }
+
+    // Initialize fade service.
+    ledc_fade_func_install(0);
+
+    ledc_cbs_t ledc_cbs = {
+        .fade_cb = ledc_fade_end_cb,
+    };
+    for (int ch = 0; ch < LEDC_PWM_NUMS; ch++) {
+        esp_err_t err = ledc_cb_register(ledc_channel[ch].speed_mode, ledc_channel[ch].channel, &ledc_cbs, NULL);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "ledc_cb_register failed ch=%d err=%d", ch, (int)err);
+        }
+    }
+
+    for (int ch = 0; ch < LEDC_PWM_NUMS; ch++) 
+    {
+        servo_status[ch].is_busy = false;
+        memset(&servo_status[ch].sequence, 0, sizeof(ServoSequence_t));
+    }
+    
+    xTaskCreate(servo_sequence_task, "ServoCtrl", 4096, NULL, configMAX_PRIORITIES-3, &servo_task_handle);
+
+// 例子：
+    qmsd_runing_motor_init();
+    motor_initialized = true;
+//设置系统状态 两种方式 具体状态参考 MotorState
+
+}

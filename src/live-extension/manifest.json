@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "视频号直播弹幕助手",
+  "version": "0.4.0",
+  "description": "从已登录的视频号助手直播管理页读取新评论，按真实开播会话去重后转发给本机小播网关。",
+  "permissions": ["storage", "sidePanel", "tabs", "scripting", "webNavigation", "alarms"],
+  "host_permissions": ["https://channels.weixin.qq.com/*", "http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "视频号直播弹幕助手" },
+  "side_panel": { "default_path": "panel.html" },
+  "content_scripts": [{
+    "matches": ["https://channels.weixin.qq.com/platform/live/liveBuild*", "https://channels.weixin.qq.com/micro/live/*"],
+    "js": ["network.js"],
+    "run_at": "document_start",
+    "all_frames": true,
+    "world": "MAIN"
+  }, {
+    "matches": ["https://channels.weixin.qq.com/platform/live/liveBuild*", "https://channels.weixin.qq.com/micro/live/*"],
+    "js": ["comments.js"],
+    "run_at": "document_start",
+    "all_frames": true,
+    "world": "ISOLATED"
+  }]
+}

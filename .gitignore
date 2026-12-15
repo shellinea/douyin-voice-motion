@@ -1,0 +1,13 @@
+build*/
+.env*
+sdkconfig
+*.log
+*.mp3
+*.bin
+*.key
+*.pem
+node_modules/
+runtime/
+.aiha-device-id
+data*/
+__pycache__/

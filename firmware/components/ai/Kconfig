@@ -1,0 +1,55 @@
+menu "Live comment proof of concept"
+    config LIVE_COMMENT_ENABLE
+        bool "Enable live comment playback"
+        default n
+
+    config LIVE_COMMENT_GATEWAY_URL
+        string "Gateway URL on LAN"
+        depends on LIVE_COMMENT_ENABLE
+        default "http://192.0.2.1:8788"
+
+    config LIVE_COMMENT_DEVICE_TOKEN
+        string "Gateway device token"
+        depends on LIVE_COMMENT_ENABLE
+        default ""
+
+    config LIVE_COMMENT_PROTOCOL_VERSION
+        int "Device protocol version reported to gateway"
+        depends on LIVE_COMMENT_ENABLE
+        default 2
+        help
+            2 = 完整人工 busy / owner 代次 / started-deferred-interrupted ACK。
+            低于网关要求时网关会拒绝开启自动话题。
+
+    config LIVE_COMMENT_STATE_INTERVAL_MS
+        int "Device state heartbeat interval (ms)"
+        depends on LIVE_COMMENT_ENABLE
+        default 1000
+
+    config LIVE_COMMENT_PLAY_START_MS
+        int "Wait for playback start confirmation (ms)"
+        depends on LIVE_COMMENT_ENABLE
+        default 3000
+
+    config LIVE_COMMENT_PLAY_MAX_MS
+        int "Maximum single playback duration (ms)"
+        depends on LIVE_COMMENT_ENABLE
+        default 300000
+
+    config LIVE_COMMENT_STOP_CONFIRM_MS
+        int "Manual preemption stop confirmation deadline (ms)"
+        depends on LIVE_COMMENT_ENABLE
+        default 2000
+
+    config AUDIO_STOP_TIMEOUT_MS
+        int "Bounded wait for audio stop (ms)"
+        default 3000
+
+    config CHAT_MANUAL_SETTLE_MS
+        int "Manual busy settle time before releasing (ms)"
+        default 400
+
+    config CHAT_MANUAL_MAX_MS
+        int "Manual busy hard timeout (ms)"
+        default 120000
+endmenu

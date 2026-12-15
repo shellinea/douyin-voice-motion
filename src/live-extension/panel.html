@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>视频号直播弹幕助手</title><link rel="stylesheet" href="panel.css"></head>
+<body>
+  <header><div class="logo">视频号</div><div><h1>直播弹幕助手 <small>v0.4.0</small></h1><p>视频号助手 · 主播版</p></div><button id="openPage" title="打开直播管理页">↗</button></header>
+  <div class="status"><span id="dot"></span><span id="connection">正在检查页面与网关…</span></div>
+  <nav><button data-tab="live" class="active">直播</button><button data-tab="auto">自动话题</button><button data-tab="rules">规则</button><button data-tab="logs">记录</button><button data-tab="settings">设置</button></nav>
+
+  <section id="live" class="view active">
+    <div class="stats">
+      <div><span>页面消息批次</span><strong id="batches">0</strong></div>
+      <div><span>收到评论</span><strong id="received">0</strong></div>
+      <div><span>网关队列</span><strong id="queue">—</strong></div>
+      <div><span>机器人</span><strong id="device">—</strong></div>
+    </div>
+    <div class="filters"><button class="active">全部</button><button>评论</button><span>只转发包含“小播”的评论</span></div>
+    <div id="feed" class="feed"><p class="empty">等待视频号直播评论…</p></div>
+  </section>
+
+  <section id="auto" class="view">
+    <h2>自动话题</h2>
+    <p>空闲满阈值后，从「公司 / 产品 / 项目市场前景 / 产品竞品」中随机不重复选题，用已配置知识库回答。单题保护：当前题讲完才处理积压弹幕。</p>
+    <p>状态：<strong id="autoState">—</strong></p>
+    <p>轮次：<span id="autoRound">—</span></p>
+    <p>人工占用：<span id="manualState">—</span></p>
+    <p>故障：<span id="faultState">—</span></p>
+    <p id="blockers">门禁：—</p>
+    <button id="autoToggle">开启自动话题</button>
+    <p id="autoHint"></p>
+  </section>
+
+  <section id="rules" class="view">
+    <h2>处理规则</h2>
+    <p>视频号评论由网页消息只读采集。只有包含“小播”的文字评论会转给本机网关；自动话题不会被伪装成观众评论。</p>
+    <p>采集门禁四项必须同时满足才会提交与派发：</p>
+    <ul>
+      <li>页面存活：<strong id="gateAlive">—</strong></li>
+      <li>采集就绪：<strong id="gateCollector">—</strong></li>
+      <li>真实开播（有效消息流）：<strong id="gateLive">—</strong></li>
+      <li>历史边界已建立：<strong id="gateBoundary">—</strong></li>
+    </ul>
+    <p>当前开播会话：<code id="gateSession">—</code></p>
+    <p>未确认提交：<span id="gateOutbox">—</span></p>
+    <p id="gateCounters">—</p>
+    <button id="flushOutbox">补发未确认</button>
+    <p id="outboxHint"></p>
+  </section>
+
+  <section id="logs" class="view">
+    <h2>运行记录</h2>
+    <p id="lastStatus">等待采集脚本…</p>
+    <p id="networkCounters">请求 0 · 响应 0 · 解析 0</p>
+    <p id="framePaths">注入页面：等待…</p>
+    <p id="gatewayStatus">正在检查网关…</p>
+    <button id="reconnect">重新连接采集</button>
+  </section>
+
+  <section id="settings" class="view">
+    <h2>连接设置</h2>
+    <p>网页：视频号助手直播管理页</p>
+    <p><label>网关地址 <input id="gatewayUrl" type="text" placeholder="http://127.0.0.1:8788"></label></p>
+    <p><label>配对令牌 <input id="feedToken" type="password" placeholder="与网关 LIVE_FEED_TOKEN 一致"></label></p>
+    <button id="saveConfig">保存并配对</button>
+    <p id="configHint"></p>
+    <p>令牌只保存在扩展后台，不注入网页，也不复用云端模型密钥。</p>
+    <button id="refresh">刷新状态</button>
+  </section>
+
+  <script src="panel.js"></script>
+</body></html>

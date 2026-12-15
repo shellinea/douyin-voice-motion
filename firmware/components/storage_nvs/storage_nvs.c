@@ -1,0 +1,122 @@
+#include "storage_nvs.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+
+#define TAG "NVS"
+
+#define STORAGE_NAMESPACE "storage"
+
+static nvs_handle_t storage_handle;
+
+void storage_nvs_init() {
+    esp_err_t err = nvs_open(STORAGE_NAMESPACE, NVS_READWRITE, &storage_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "NVS Init Failed");
+    }
+}
+
+esp_err_t storage_nvs_write_blob(const char* key, const void* value, uint32_t len) {
+    if (!storage_handle) {
+        return ESP_FAIL;
+    }
+    nvs_set_blob(storage_handle, key, value, len);
+    return nvs_commit(storage_handle);
+}
+
+
+esp_err_t storage_nvs_write_u8(const char* key, const uint8_t value) {
+    if (!storage_handle) {
+        return ESP_FAIL;
+    }
+    nvs_set_u8(storage_handle, key, value);
+    return nvs_commit(storage_handle);
+}
+
+esp_err_t storage_nvs_read_u8(const char* key, uint8_t* value) {
+    if (!storage_handle) {
+        return ESP_FAIL;
+    }
+    esp_err_t err = nvs_get_u8(storage_handle, key, value);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return ESP_OK;
+}
+
+esp_err_t storage_nvs_write_str(const char* key, const char* str) {
+    if (!storage_handle) {
+        return ESP_FAIL;
+    }
+    nvs_set_str(storage_handle, key, str);
+    return nvs_commit(storage_handle);
+}
+
+esp_err_t storage_nvs_read_str(const char* key, char** string, uint32_t* len) {
+    if (!storage_handle) {
+        return ESP_FAIL;
+    }
+    size_t required_size = 0; // value will default to 0, if not set yet in NVS
+    esp_err_t err = nvs_get_str(storage_handle, key, NULL, &required_size);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)
+        return err;
+    char* string_data = heap_caps_calloc(1, required_size + sizeof(char), MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+    if (required_size > 0) {
+        err = nvs_get_str(storage_handle, key, string_data, &required_size);
+        if (err != ESP_OK) {
+            free(string_data);
+            return err;
+        }
+    }
+    *len = required_size;
+    *string = string_data;
+    return ESP_OK;
+}
+
+esp_err_t storage_nvs_read_blob(const char* key, void** value, uint32_t* len) {
+    if (!storage_handle) {
+        return ESP_FAIL;
+    }
+
+    size_t required_size = 0; // value will default to 0, if not set yet in NVS
+    esp_err_t err = nvs_get_blob(storage_handle, key, NULL, &required_size);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        return err;
+    }
+
+    if (len && *len && *len != required_size) {
+        return ESP_FAIL;
+    }
+
+    // Read previously saved blob if available
+    void* run_time = heap_caps_malloc(required_size + sizeof(uint32_t), MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+    if (required_size > 0) {
+        err = nvs_get_blob(storage_handle, key, run_time, &required_size);
+        if (err != ESP_OK) {
+            free(run_time);
+            return err;
+        }
+    }
+    if (value) {
+        *value = run_time;
+    } else {
+        free(run_time);
+    }
+    if (len) {
+        *len = required_size;
+    }
+    return ESP_OK;
+}
+
+esp_err_t storage_nvs_reset() {
+    // nvs_erase_key(storage_handle, "wifiCfg");
+    // nvs_erase_key(storage_handle, "nikeName");
+    nvs_erase_all(storage_handle);
+    return nvs_commit(storage_handle);
+}
+
+esp_err_t storage_nvs_erase_key(const char* key) {
+    nvs_erase_key(storage_handle, key);
+    return nvs_commit(storage_handle);
+}
