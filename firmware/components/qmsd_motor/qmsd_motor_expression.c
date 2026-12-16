@@ -52,10 +52,13 @@ static uint16_t get_hold_time_for_servo3_4(void)
 static const uint16_t SOUND_POSITIONS[] = {600, 700, 800, 900, 1000, 1070};
 enum { POS_COUNT = sizeof(SOUND_POSITIONS)/sizeof(*SOUND_POSITIONS) };
 
-/* Same six calibrated slots. Pick by pose, never map loudness to travel. */
+/* V3: use the validated speech travel in both builds; keep V2 timing. */
 uint16_t mouth_rhythm_pulse(mr_pose_t pose)
 {
-    if (pose == MR_OPEN) return SOUND_POSITIONS[3 + rand() % (POS_COUNT - 3)];
+    static const uint16_t closed[] = {500, 550, 600};
+    static const uint16_t open[] = {900, 1000, 1100, 1200, 1300};
+    if (pose == MR_OPEN) return open[rand() % (sizeof open / sizeof open[0])];
+    if (pose == MR_CLOSED) return closed[rand() % (sizeof closed / sizeof closed[0])];
     if (pose == MR_RELAX) return SOUND_POSITIONS[1 + rand() % 2];
     return SOUND_POSITIONS[0];
 }
