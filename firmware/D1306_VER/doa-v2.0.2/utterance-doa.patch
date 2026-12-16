@@ -1,0 +1,135 @@
+diff --git old/app_audio_handle/cias_voice_upload.c new/app_audio_handle/cias_voice_upload.c
+index bdcadd1..ac1ae69 100644
+--- old/app_audio_handle/cias_voice_upload.c
++++ new/app_audio_handle/cias_voice_upload.c
+@@ -17,4 +17,5 @@
+ #include "cias_aiot_protocol.h"
+ #include "user_config.h"
++#include "doa_app_handle.h"
+
+ #ifdef USER_PLAY_BY_UART
+@@ -115,4 +116,7 @@ void asr_wakeup_on_handle(void)
+ void asr_wakeup_exit_handle(void)
+ {
++#if USE_AI_DOA
++    doa_speech_cancel();
++#endif
+     gCiasAiotRunParam.is_wake_up_flag = false;
+     g_keepalive.wakeup_status = false;      //心跳包 唤醒标志
+@@ -120,4 +124,7 @@ void asr_wakeup_exit_handle(void)
+ void cias_aiot_vad_start_handle(int cmd)
+ {
++#if USE_AI_DOA
++    if (!gCiasAiotRunParam.is_vad_on_flag) doa_speech_begin();
++#endif
+     mprintf("----vad start----\r\n");
+     user_send_record_ctrl(U_CMD_AND_DATA, CMD_RECORD_CTRL, RECORD_SEND_START);
+diff --git old/app_doa/doa_app_handle.c new/app_doa/doa_app_handle.c
+index 7f7bab3..49e694c 100644
+--- old/app_doa/doa_app_handle.c
++++ new/app_doa/doa_app_handle.c
+@@ -1,7 +1,70 @@
+ #include "doa_app_handle.h"
++#include "asr_api.h"
++// This SDK library exports get_decoded_frames; the asrtop wrapper is absent.
++extern short get_decoded_frames(void);
++#include "status_share.h"
++#include "cias_aiot_protocol.h"
++#include "user_uart_audio_send.h"
++#include "task.h"
+
+ #if USE_AI_DOA
++extern CiasAiotRunParamTypedef gCiasAiotRunParam;
+ int g_current_doa_angle = 0;
+-int g_doa_out_result_flag = 0;   //doa输出角度信息标志
++volatile int g_doa_out_result_flag = 0;   //doa输出角度信息标志
++// One request per utterance. Use decoded frame indices, as the ASR path does.
++static volatile int speech_doa_state;
++static uint16_t speech_start_frame;
++static TickType_t speech_request_tick;
++
++void doa_speech_cancel(void)
++{
++    speech_doa_state = 0;
++}
++
++void doa_speech_begin(void)
++{
++    speech_doa_state = 0;
++    if (!gCiasAiotRunParam.is_wake_up_flag ||
++        ciss_get(CI_SS_PLAY_STATE) == CI_SS_PLAY_STATE_PLAYING) {
++        return;
++    }
++    speech_start_frame = (uint16_t)get_decoded_frames();
++    speech_request_tick = xTaskGetTickCount();
++    speech_doa_state = 1;
++}
++
++static void doa_speech_poll(void)
++{
++    if (!speech_doa_state) return;
++    if (!gCiasAiotRunParam.is_wake_up_flag ||
++        ciss_get(CI_SS_PLAY_STATE) == CI_SS_PLAY_STATE_PLAYING) {
++        doa_speech_cancel();
++        return;
++    }
++    if (speech_doa_state == 1) {
++        uint16_t frames = (uint16_t)((uint16_t)get_decoded_frames() - speech_start_frame);
++        if (frames >= 20 && frames < 100 && !ciss_get(CI_SS_ALG_DOA_IS_BUSYING)) {
++            g_doa_out_result_flag = 0;
++            ciss_set(CI_SS_WAKE_UP_START_INDEX_FOR_DOA, (short)speech_start_frame);
++            ciss_set(CI_SS_WAKE_UP_VALID_FRAME_LEN_FOR_DOA, frames);
++            speech_doa_state = 2;
++            speech_request_tick = xTaskGetTickCount();
++            ciss_set(CI_SS_ALG_DOA_IS_BUSYING, 1);
++        } else if (frames >= 100 ||
++                   xTaskGetTickCount() - speech_request_tick > pdMS_TO_TICKS(1000)) {
++            doa_speech_cancel();
++        }
++    } else if (!ciss_get(CI_SS_ALG_DOA_IS_BUSYING) && g_doa_out_result_flag) {
++        g_doa_out_result_flag = 0;
++        doa_speech_cancel();
++        if (g_current_doa_angle >= 0 && g_current_doa_angle <= 180) {
++            send_doa_report();
++        }
++    } else if (xTaskGetTickCount() - speech_request_tick > pdMS_TO_TICKS(1000)) {
++        // Never resend a cached angle when calculation fails.
++        doa_speech_cancel();
++    }
++}
++
+ #if CLOUD_UART_PROTOCOL_EN
+ #include "chipintelli_cloud_protocol.h"
+@@ -33,6 +96,6 @@ void ci_doa_get_cb(int audio_state, int doa_angle)
+ void ci_doa_get_cb(int audio_state, int doa_angle)
+ {
+-    g_doa_out_result_flag = 1;
+     g_current_doa_angle = doa_angle;
++    g_doa_out_result_flag = 1;
+-	mprintf("--------doa angle: %d°\n", doa_angle);
++	mprintf("--------doa angle: %d°\n", doa_angle);
+
+@@ -54,10 +117,6 @@ void doa_out_result_hand_task(void *p)
+     while(1)
+     {
+-        if(g_doa_out_result_flag)
+-        {
+-            g_doa_out_result_flag = 0;
+-            //执行具体的操作-用户添加
+-        }
+-        vTaskDelay(50);
++        doa_speech_poll();
++        vTaskDelay(pdMS_TO_TICKS(10));
+     }
+ }
+diff --git old/app_doa/doa_app_handle.h new/app_doa/doa_app_handle.h
+index bedc1b5..74e6ecf 100644
+--- old/app_doa/doa_app_handle.h
++++ new/app_doa/doa_app_handle.h
+@@ -15,3 +15,5 @@
+ #include "remote_api_for_host.h"
+ void doa_out_result_hand_task(void *p);
++void doa_speech_begin(void);
++void doa_speech_cancel(void);
+ #endif
+\ No newline at end of file

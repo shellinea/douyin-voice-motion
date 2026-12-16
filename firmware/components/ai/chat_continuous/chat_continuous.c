@@ -670,24 +670,11 @@ static void chat_conversation_task(void* arg) {
 
         EventBits_t event = xEventGroupWaitBits(chat_event_group, 0xffff, pdTRUE, pdFALSE, 0);
 
-        if (audio_hardware_get_doa_angle()) {
-            extern uint16_t doa_angle;
-            extern uint16_t doa_angle_flag;
-            doa_angle_flag = 1;
-            ESP_LOGI(TAG, "doa angle: %d", doa_angle);
-            extern void servo_wise_action(uint16_t target_angle);
-            // 15 30 45  60 75   90 105  120 135  150 165 180
-            if (doa_angle <= 45) {
-                servo_wise_action(2100);
-            } else if (doa_angle > 45 && doa_angle < 90) {
-                servo_wise_action(1800);
-            } else if (doa_angle >= 90 && doa_angle <= 105) {
-                servo_wise_action(1500);
-            } else if (doa_angle > 105 && doa_angle <= 135) {
-                servo_wise_action(1050);
-            } else if (doa_angle > 135 && doa_angle <= 180) {
-                servo_wise_action(700);
-            }
+        const int doa_angle = audio_hardware_take_doa_angle();
+        if (doa_angle >= 0) {
+            const uint16_t pulse = doa_pulse_us(doa_angle);
+            ESP_LOGI(TAG, "doa angle: %d, eye_us=%u", doa_angle, (unsigned)pulse);
+            if (pulse) servo_wise_action(pulse);
         }
 
         // 处理d1306 ota start

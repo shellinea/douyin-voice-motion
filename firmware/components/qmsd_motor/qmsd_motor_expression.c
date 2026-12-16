@@ -499,13 +499,13 @@ void servo_L_R_left_action(void)
         {1500, transition_time_reset, 0, "UP_SERVO3"},
         {target_pulse, transition_time_target, hold_time, "UP_SERVO3"}, 
     };
-    start_servo_sequence(3, servo3_step, 2, 1, true, 1);
+    start_eye_sequence(3, servo3_step, EYE_AMBIENT);
 
     Step_t servo4_step[] = {
         {1500, transition_time_reset, 0, "UP_SERVO4"},
         {1500, transition_time_target, hold_time, "UP_SERVO4"}, 
     };
-    start_servo_sequence(4, servo4_step, 2, 1, true, 1);
+    start_eye_sequence(4, servo4_step, EYE_AMBIENT);
 }
 
 // 3/4号舵机共同控制眼球转动，向右
@@ -519,13 +519,13 @@ void servo_L_R_right_action(void)
         {1500, transition_time_reset, 0, "UP_SERVO3"},
         {target_pulse, transition_time_target, hold_time, "UP_SERVO3"}, 
     };
-    start_servo_sequence(3, servo3_step, 2, 1, true, 1);
+    start_eye_sequence(3, servo3_step, EYE_AMBIENT);
 
     Step_t servo4_step[] = {
         {1500, transition_time_reset, 0, "UP_SERVO4"},
         {1500, transition_time_target, hold_time, "UP_SERVO4"}, 
     };
-    start_servo_sequence(4, servo4_step, 2, 1, true, 1);
+    start_eye_sequence(4, servo4_step, EYE_AMBIENT);
 }
 
 // 3/4号舵机共同控制眼球转动，向上
@@ -539,13 +539,13 @@ void servo_U_D_up_action(void)
         {1500, transition_time_reset, 0, "UP_SERVO3"},
         {1500, transition_time_target, hold_time, "UP_SERVO3"}, 
     };
-    start_servo_sequence(3, servo3_step, 2, 1, true, 1);
+    start_eye_sequence(3, servo3_step, EYE_AMBIENT);
 
     Step_t servo4_step[] = {
         {1500, transition_time_reset, 0, "UP_SERVO4"},
         {target_pulse, transition_time_target, hold_time, "UP_SERVO4"}, 
     };
-    start_servo_sequence(4, servo4_step, 2, 1, true, 1);
+    start_eye_sequence(4, servo4_step, EYE_AMBIENT);
 }
 
 // 3/4号舵机共同控制眼球转动，向下
@@ -559,13 +559,13 @@ void servo_U_D_down_action(void)
         {1500, transition_time_reset, 0, "UP_SERVO3"},
         {1500, transition_time_target, hold_time, "UP_SERVO3"}, 
     };
-    start_servo_sequence(3, servo3_step, 2, 1, true, 1);
+    start_eye_sequence(3, servo3_step, EYE_AMBIENT);
 
     Step_t servo4_step[] = {
         {1500, transition_time_reset, 0, "UP_SERVO4"},
         {target_pulse, transition_time_target, hold_time, "UP_SERVO4"}, 
     };
-    start_servo_sequence(4, servo4_step, 2, 1, true, 1);
+    start_eye_sequence(4, servo4_step, EYE_AMBIENT);
 }
 
 // 3/4号舵机共同控制眼球转动， 左上
@@ -580,13 +580,13 @@ void servo_3_4_left_up_action(void)
         {1500, transition_time_reset, 0, "UP_SERVO3"},
         {target_pulse2, transition_time_target, hold_time, "UP_SERVO3"}, 
     };
-    start_servo_sequence(3, servo3_step, 2, 1, true, 1);
+    start_eye_sequence(3, servo3_step, EYE_AMBIENT);
 
     Step_t servo4_step[] = {
         {1500, transition_time_reset, 0, "UP_SERVO4"},
         {target_pulse, transition_time_target, hold_time, "UP_SERVO4"}, 
     };
-    start_servo_sequence(4, servo4_step, 2, 1, true, 1);
+    start_eye_sequence(4, servo4_step, EYE_AMBIENT);
 }
 
 // 3/4号舵机共同控制眼球转动， 左下
@@ -601,13 +601,13 @@ void servo_3_4_left_down_action(void)
         {1500, transition_time_reset, 0, "UP_SERVO3"},
         {target_pulse2, transition_time_target, hold_time, "UP_SERVO3"}, 
     };
-    start_servo_sequence(3, servo3_step, 2, 1, true, 1);
+    start_eye_sequence(3, servo3_step, EYE_AMBIENT);
 
     Step_t servo4_step[] = {
         {1500, transition_time_reset, 0, "UP_SERVO4"},
         {target_pulse, transition_time_target, hold_time, "UP_SERVO4"}, 
     };
-    start_servo_sequence(4, servo4_step, 2, 1, true, 1);
+    start_eye_sequence(4, servo4_step, EYE_AMBIENT);
 }
 
 // 3/4号舵机共同控制眼球转动， 右上
@@ -622,13 +622,13 @@ void servo_3_4_right_up_action(void)
         {1500, transition_time_reset, 0, "UP_SERVO3"},
         {target_pulse2, transition_time_target, hold_time, "UP_SERVO3"}, 
     };
-    start_servo_sequence(3, servo3_step, 2, 1, true, 1);
+    start_eye_sequence(3, servo3_step, EYE_AMBIENT);
 
     Step_t servo4_step[] = {
         {1500, transition_time_reset, 0, "UP_SERVO4"},
         {target_pulse, transition_time_target, hold_time, "UP_SERVO4"}, 
     };
-    start_servo_sequence(4, servo4_step, 2, 1, true, 1);
+    start_eye_sequence(4, servo4_step, EYE_AMBIENT);
 }
 
 // 3/4号舵机共同控制眼球转动， 右下
@@ -644,13 +644,13 @@ void servo_3_4_right_down_action(void)
         {1500, transition_time_reset, 0, "RIGHT_UP_SERVO3"},
         {target_pulse2, transition_time_target, hold_time, "RIGHT_UP_SERVO3"}, 
     };
-    start_servo_sequence(3, servo3_step, 2, 1, true, 1);
+    start_eye_sequence(3, servo3_step, EYE_AMBIENT);
 
     Step_t servo4_step[] = {
         {1500, transition_time_reset, 0, "RIGHT_UP_SERVO4"},
         {target_pulse, transition_time_target, hold_time, "RIGHT_UP_SERVO4"}, 
     };
-    start_servo_sequence(4, servo4_step, 2, 1, true, 1);
+    start_eye_sequence(4, servo4_step, EYE_AMBIENT);
 }
 
 
@@ -1401,13 +1401,10 @@ void servo_Cute_action(void)
     }
 }
 
-void servo_wise_action(uint16_t target_angle)
+void servo_wise_action(uint16_t target_pulse)
 {
-    Step_t servo3_steps[] = 
-    {
-        {target_angle, 180, 0, "wise"},
-    };
-    start_servo_sequence(3, servo3_steps, 1, 0, false, 1); 
+    const Step_t gaze = {target_pulse, DOA_MOVE_MS, DOA_HOLD_MS, "wise"};
+    start_eye_sequence(3, &gaze, EYE_DOA);
 }
 
 // 眼球顺时针转动，后逆时针转动（包含回中动作）

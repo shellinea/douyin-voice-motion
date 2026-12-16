@@ -98,8 +98,9 @@ void init_ledc_channels(void)
 }
 
 
-esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t step_count,
-                             uint8_t start_step, bool reverse, uint8_t loops) 
+static esp_err_t enqueue_sequence(uint8_t servo_num, const Step_t* steps, uint8_t step_count,
+                                  uint8_t start_step, bool reverse, uint8_t loops,
+                                  eye_origin_t origin)
 {
     ESP_LOGI(TAG, "start_servo_sequence: [%d]", __LINE__);
 
@@ -118,6 +119,7 @@ esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t s
     // 安全初始化序列
     ServoSequence_t new_seq = {0};
     new_seq.servo_num = servo_num;
+    new_seq.eye_origin = origin;
     new_seq.step_count = step_count;
     new_seq.reverse_loop = reverse;
     new_seq.loop_times = loops;
@@ -142,6 +144,21 @@ esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t s
     }
 
     return ESP_OK;
+}
+
+esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t step_count,
+                               uint8_t start_step, bool reverse, uint8_t loops)
+{
+    return enqueue_sequence(servo_num, steps, step_count, start_step, reverse, loops, EYE_EXPLICIT);
+}
+
+esp_err_t start_eye_sequence(uint8_t servo_num, const Step_t *steps, eye_origin_t origin)
+{
+    if (origin == EYE_AMBIENT && (servo_num == 3 || servo_num == 4))
+        return enqueue_sequence(servo_num, steps, 2, 1, true, 1, origin);
+    if (origin == EYE_DOA && servo_num == 3)
+        return enqueue_sequence(3, steps, 1, 0, false, 1, origin);
+    return ESP_ERR_INVALID_ARG;
 }
 
 esp_err_t stop_servo_sequence(uint8_t servo_num) 
@@ -247,6 +264,30 @@ static void servo_sequence_task(void* arg)
 
             case SERVO_TYPE_RESET:
             case SERVO_TYPE_CTL:
+                if (servo_num == 3 || servo_num == 4) {
+                    const ServoSequence_t *x = &servo_status[2].sequence;
+                    if (x->step_count && doa_blocks(seq->eye_origin, x->eye_origin,
+                            x->is_transitioning, xTaskGetTickCount(), x->step_start_tick,
+                            pdMS_TO_TICKS(x->steps[0].transition_time + x->steps[0].hold_time))) {
+                        if (seq->eye_origin == EYE_DOA) ESP_LOGI(TAG, "DOA hold: skip new angle");
+                        break; // Discard only this message, never skip mouth processing.
+                    }
+                    if (seq->eye_origin == EYE_DOA) {
+                        if (qmsd_motor_get_lock_status() ||
+                            qmsd_motor_get_state() == MOTOR_STATE_EXPRESSION) break;
+                        // A vertical ambient sequence already in progress must not
+                        // run its next step during focus. Keep PWM at its current duty.
+                        Servo_status_t *y = &servo_status[3];
+                        if (y->sequence.eye_origin == EYE_AMBIENT) {
+                            if (y->fade_active) {
+                                ledc_fade_stop(ledc_channel[3].speed_mode, 3);
+                                y->fade_active = false;
+                            }
+                            memset(&y->sequence, 0, sizeof(y->sequence));
+                            y->is_busy = false;
+                        }
+                    }
+                }
                 memcpy(&status->sequence, &rev_msg.sequence, sizeof(ServoSequence_t));
                 break;
 
@@ -331,7 +372,18 @@ static void servo_sequence_task(void* arg)
                     seq->is_transitioning = true;
                     seq->step_start_tick = xTaskGetTickCount();
                     status->is_busy = true;
+                    if (seq->eye_origin == EYE_DOA) {
+                        ESP_LOGI(TAG, "DOA focus pulse=%u move_ms=%u hold_ms=%u",
+                                 (unsigned)step->target_pulse, (unsigned)step->transition_time,
+                                 (unsigned)step->hold_time);
+                    }
                 }else {
+                    if (seq->eye_origin == EYE_DOA) {
+                        memset(seq, 0, sizeof(*seq));
+                        status->is_busy = false;
+                        ESP_LOGE(TAG, "DOA fade failed; released focus");
+                        continue;
+                    }
                     ESP_LOGE(TAG, "Servo%d fade failed", servo_num);
                 }
             }

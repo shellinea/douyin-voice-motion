@@ -3,6 +3,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/ledc.h"
+#include "doa_focus.h"
 #include "freertos/semphr.h"
 
 // LEDC 配置参数
@@ -35,6 +36,7 @@ typedef struct {
 // 舵机动作序列
 typedef struct {
     uint8_t servo_num;         // 舵机编号（1~5）
+    eye_origin_t eye_origin;
     Step_t steps[10];           // 最大10个步骤
     uint8_t step_count;        // 实际步骤数
     bool reverse_loop;         // 是否反向循环
@@ -114,6 +116,10 @@ esp_err_t user_set_fade_with_time(ledc_mode_t speed_mode, ledc_channel_t channel
  */
 esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t step_count,
     uint8_t start_step, bool reverse, uint8_t loops);
+
+// Ambient eye sequences have two steps; DOA has one horizontal step.
+esp_err_t start_eye_sequence(uint8_t servo_num, const Step_t *steps, eye_origin_t origin);
+void servo_wise_action(uint16_t target_pulse);
 
 /* 停止舵机动作序列 */
 esp_err_t stop_servo_sequence(uint8_t servo_num);

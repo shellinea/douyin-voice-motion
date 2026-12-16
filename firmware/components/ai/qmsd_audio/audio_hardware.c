@@ -1,4 +1,5 @@
 #include "mouth_rhythm.h"
+#include "doa_focus.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -34,7 +35,6 @@ typedef enum {
     HARDWARE_EVENT_D1306_OTA_START = BIT(7),
     HARDWARE_EVENT_D1306_OTA_END = BIT(8),
 
-    HARDWARE_EVENT_DOA_REPORT = BIT(9),
 } hardware_event_t;
 
 // mp3 播放控制
@@ -53,7 +53,7 @@ typedef enum {
     // d130x上报， 录音控制
     CMD_RECORD_CTRL = 0x02,  // 1 byte: 0: 无效， 1: 开始录音，2: 停止录音
     // d130x上报，唤醒后发送角度    完成
-    CMD_DOA_REPORT = 0x03,  // 1 byte: 角度
+    CMD_DOA_REPORT = 0x03,  // 1 byte or little-endian int
     // ESP32发送，音量控制          未完成
     CMD_VOLUME_CTRL = 0x04,  // 1 byte: 音量数值
     // d130x上报， 命令词检测到后发送   完成
@@ -157,8 +157,8 @@ static audio_hardware_d1306_ota_cb_t d1306_ota_cb = NULL;
 
 static uint8_t factory_test_result = 0;
 
-uint16_t doa_angle = 0;
-uint16_t doa_angle_flag = 0;
+// A single mailbox consumes the latest complete report exactly once.
+static int pending_doa = -1;
 
 bool d1306_ota_flag = false;
 
@@ -337,10 +337,11 @@ void audio_hardware_task(void* arg) {
                     xEventGroupSetBits(hardware_event, HARDWARE_EVENT_VAD_END);
                 }
             } else if (uart_frame.cmd == CMD_DOA_REPORT && uart_frame.len > 0) {
-                ESP_LOGI(TAG, "recv doa report: %d", uart_frame.buffer[0]);
-                doa_angle = uart_frame.buffer[0];
-
-                xEventGroupSetBits(hardware_event, HARDWARE_EVENT_DOA_REPORT);
+                const int angle = doa_decode(uart_frame.buffer, uart_frame.len);
+                if (angle >= 0) {
+                    __atomic_store_n(&pending_doa, angle, __ATOMIC_RELEASE);
+                    ESP_LOGI(TAG, "recv doa report: %d", angle);
+                }
             } else if (uart_frame.cmd == CMD_PCM_DATA && uart_frame.len > 0) {
                 // 如果没有配网，直接丢弃PCM数据，不写入缓冲区
                 if (qmsd_wifi_sta_get_status() != STA_CONNECTED) {
@@ -387,7 +388,7 @@ void audio_hardware_task(void* arg) {
             } else if (uart_frame.cmd == CMD_FACTORY_TEST_REAL_VAL_GET) {
                 ESP_LOGW(TAG, "recv factory test real val get: %d", uart_frame.buffer[0]);
             }
-            else if (uart_frame.cmd == CMD_SYS_VERSION) {
+            else if (uart_frame.cmd == CMD_SYS_VERSION && uart_frame.len >= sizeof(partition_table_t)) {
                 partition_table_t *partition_table = (partition_table_t *)uart_frame.buffer;
                 // 检查版本是否一致
                 bool version_mismatch = false;
@@ -545,10 +546,9 @@ uint32_t audio_hardware_get_command_word_id() {
     return command_word_id;
 }
 
-int audio_hardware_get_doa_angle()
+int audio_hardware_take_doa_angle(void)
 {
-    EventBits_t event = xEventGroupWaitBits(hardware_event, HARDWARE_EVENT_DOA_REPORT, pdTRUE, pdTRUE, 0);
-    return (event & HARDWARE_EVENT_DOA_REPORT) ? 1 : 0;
+    return __atomic_exchange_n(&pending_doa, -1, __ATOMIC_ACQ_REL);
 }
 
 int audio_hardware_get_d1306_ota_start() {

@@ -445,13 +445,7 @@ static void update_player_mode(void)
     /*--------- 3/4号舵机眼球控制 ---------*/
     if ((now - motor_ctrl.player.servo3_4_last) * portTICK_PERIOD_MS >= motor_ctrl.player.servo3_4_interval) 
     {
-        extern uint16_t doa_angle_flag;
-        if(doa_angle_flag != 1)
-        {
-            execute_L_R_eye_action();
-        }else{
-            doa_angle_flag = 0;
-        }
+        execute_L_R_eye_action();  // ServoCtrl arbitrates against the actual DOA interval.
         motor_ctrl.player.servo3_4_last = now;
         motor_ctrl.player.servo3_4_interval = get_player_servo3_4_interval();
     }
@@ -501,13 +495,7 @@ static void update_silent_mode(void)
 
     /*--------- 3/4号舵机眼球控制 ---------*/
     if (current_ms - motor_ctrl.silent.eye_last >= motor_ctrl.silent.eye_interval) {
-        extern uint16_t doa_angle_flag;
-        if(doa_angle_flag != 1)
-        {
-            execute_random_eye_action();
-        }else{
-            doa_angle_flag = 0;
-        }
+        execute_random_eye_action();  // ServoCtrl arbitrates against the actual DOA interval.
         motor_ctrl.silent.eye_last = current_ms;
         motor_ctrl.silent.eye_interval = get_silent_eye_interval();
     }

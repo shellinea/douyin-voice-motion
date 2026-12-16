@@ -99,6 +99,20 @@ typedef struct
 
 #define FIRMWARE_URL ""
 
+// Second, explicitly identified companion profile. Do not change the default
+// download URL or force an automatic conversion on legacy V3 hardware.
+static inline bool d1306_is_doa_v202(const partition_table_t *p)
+{
+    return p && p->soft_ware_version == 0x00020002u &&
+           p->user_code1_offset == 40960 && p->user_code1_crc == 35350 &&
+           p->user_code2_offset == 266240 && p->user_code2_crc == 35350 &&
+           p->asr_cmd_model_offset == 491520 && p->asr_cmd_model_crc == 56406 &&
+           p->dnn_model_offset == 499712 && p->dnn_model_crc == 254 &&
+           p->voice_offset == 1720320 && p->voice_crc == 37862 &&
+           p->user_file_offset == 2027520 && p->user_file_crc == 12600 &&
+           p->patitiontablechecksum == 7195;
+}
+
 bool d1306_ota_check(partition_table_t *partition_table);
 void check_version_mismatch_flag(void);
 

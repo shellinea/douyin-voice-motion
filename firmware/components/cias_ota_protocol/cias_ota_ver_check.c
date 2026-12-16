@@ -68,6 +68,11 @@ bool d1306_ota_check(partition_table_t *partition_table)
 
     ESP_LOGI(TAG, "patitiontablechecksum = %u",   partition_table->patitiontablechecksum);
     
+    // A validated DOA companion must not be replaced by the legacy V3 OTA.
+    if (d1306_is_doa_v202(partition_table)) {
+        ESP_LOGI(TAG, "version match: D1306 DOA 2.0.2");
+        return false;
+    }
     // 版本比较逻辑
     if(partition_table->user_code1_offset != USER_CODE1_OFFSET || partition_table->user_code1_crc != USER_CODE1_CRC ||
        partition_table->user_code2_offset != USER_CODE2_OFFSET || partition_table->user_code2_crc != USER_CODE2_CRC ||
