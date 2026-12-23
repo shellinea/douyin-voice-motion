@@ -824,7 +824,7 @@ void servo5_action(void)
     servo5_step[1].hold_time = 0;
 
     // 启动连续动作序列（执行完自动停止）
-    start_servo_sequence(5, servo5_step, 2, 1, true, 1);
+    start_eye_sequence(5, servo5_step, EYE_AMBIENT);
 }
 
 /**

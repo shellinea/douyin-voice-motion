@@ -10,6 +10,7 @@
 #include "esp_system.h"
 
 #include "aiha_audio_http.h"
+#include "listen_rhythm.h"
 #include "audio_aac.h"
 #include "audio_hardware.h"
 #include "audio_player_user.h"
@@ -1033,9 +1034,12 @@ static void audio_raw_to_aac_task(void* arg) {
     uint32_t data_len = 16000 * 2 * 20 / 1000;
     uint8_t data[data_len];
     while (raw_to_aac_task_run == 1) {
+        uint32_t session = listen_session();
         int len = audio_hardware_data_read((char*)data, data_len);
         if (len > 0) {
             audio_aac_raw_data_in(data, len);
+            /* AAC gets the bytes first. No second ring-buffer reader. */
+            listen_feed(session, data, (size_t)len);
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));
         }

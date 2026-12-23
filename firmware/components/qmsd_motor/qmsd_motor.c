@@ -1,5 +1,6 @@
 #include "qmsd_motor.h"
 #include "mouth_rhythm.h"
+#include "listen_rhythm.h"
 #include "brow_rhythm.h"
 #include "esp_timer.h"
 #include "esp_random.h"
@@ -156,7 +157,7 @@ esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t s
 
 esp_err_t start_eye_sequence(uint8_t servo_num, const Step_t *steps, eye_origin_t origin)
 {
-    if (origin == EYE_AMBIENT && (servo_num == 3 || servo_num == 4))
+    if (origin == EYE_AMBIENT && (servo_num == 3 || servo_num == 4 || servo_num == 5))
         return enqueue_sequence(servo_num, steps, 2, 1, true, 1, origin);
     return ESP_ERR_INVALID_ARG;
 }
@@ -329,6 +330,45 @@ static void apply_speech_brow(int64_t now_us)
 #endif
 }
 
+/* Only ServoCtrl writes channel 5. Never replace a manual or playback motion. */
+static const char listen_owner[] = "ListenBrow";
+static void apply_listen_brow(void)
+{
+    Servo_status_t *s = &servo_status[4];
+    ServoSequence_t *seq = &s->sequence;
+    MotorState state = qmsd_motor_get_state();
+    if (s->need_clear || qmsd_motor_get_lock_status() ||
+        (state != MOTOR_STATE_SILENT_ING && state != MOTOR_STATE_IDLE)) return;
+
+    /* Holds and blink groups are indivisible. Only the unused neutral
+     * fallback after a completed hold can give way to a fresh pose.
+     * Do not use is_busy: it is false between steps of a blink group. */
+    bool held = seq->step_count == 2 && seq->steps[0].name == listen_owner &&
+                seq->current_step == 1 && !seq->is_transitioning;
+    if (seq->step_count && seq->eye_origin != EYE_AMBIENT && !held) return;
+    if (!held && !listen_active()) return;
+    listen_move_t mv = listen_take(held, 0);
+    if (mv.kind == LN_NONE) return;
+
+    *seq = (ServoSequence_t){.servo_num=5, .direction=1, .loop_times=1};
+    if (mv.kind == LN_PAUSE) {
+        /* 4 or 6 steps fit in ServoSequence_t.steps[10]. */
+        for (unsigned i=0; i<mv.blinks; ++i) {
+            seq->steps[seq->step_count++] = (Step_t){mv.pulse,mv.out,mv.hold,listen_owner};
+            seq->steps[seq->step_count++] = (Step_t){BR_REST,mv.back,mv.open_hold,"ListenOpen"};
+        }
+    } else {
+        seq->step_count = 2;
+        seq->steps[0] = (Step_t){mv.pulse,mv.out,mv.hold,listen_owner};
+        seq->steps[1] = (Step_t){BR_REST,mv.back,0,"ListenRest"};
+    }
+#ifdef CONFIG_MOUTH_LAB
+    const char *kind = mv.kind == LN_PAUSE ? "PAUSE" : mv.kind == LN_HIGH ? "HIGH" : "NORMAL";
+    ESP_LOGI("jaw_lab", "listen flags=0x%x pose=%s pulse=%u hold=%u blinks=%u",
+             (unsigned)mv.kind, kind, (unsigned)mv.pulse, (unsigned)mv.hold, (unsigned)mv.blinks);
+#endif
+}
+
 static void servo_sequence_task(void* arg) 
 {
     static Servo_ctl_t rev_msg = {0};
@@ -367,6 +407,9 @@ static void servo_sequence_task(void* arg)
 
             case SERVO_TYPE_RESET:
             case SERVO_TYPE_CTL:
+                /* A queued idle blink may have raced the first PCM block. */
+                if (servo_num == 5 && seq->eye_origin == EYE_AMBIENT &&
+                    (listen_active() || status->sequence.step_count)) break;
                 if (servo_num == 3 || servo_num == 4) {
                     const ServoSequence_t *x = &servo_status[2].sequence;
                     if (x->step_count && doa_blocks(servo_num, x->eye_origin,
@@ -416,6 +459,7 @@ static void servo_sequence_task(void* arg)
             }
         }
 
+        apply_listen_brow();
         apply_speech_brow(now_us);
 
         // 遍历所有舵机通道
@@ -467,6 +511,14 @@ static void servo_sequence_task(void* arg)
                     seq->is_transitioning = true;
                     seq->step_start_tick = xTaskGetTickCount();
                     status->is_busy = true;
+#ifdef CONFIG_MOUTH_LAB
+                    if (servo_num == 5 && seq->steps[0].name == listen_owner) {
+                        ESP_LOGI("jaw_lab", "listen applied t=%lld step=%u/%u pulse=%u move=%u hold=%u",
+                                 (long long)now_us, (unsigned)seq->current_step+1,
+                                 (unsigned)seq->step_count, (unsigned)step->target_pulse,
+                                 (unsigned)step->transition_time, (unsigned)step->hold_time);
+                    }
+#endif
                     if (seq->eye_origin == EYE_DOA) {
                         ESP_LOGI("doa", "DOA focus pulse=%u move_ms=%u hold_ms=%u",
                                  (unsigned)step->target_pulse, (unsigned)step->transition_time,

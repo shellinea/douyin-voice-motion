@@ -1,5 +1,6 @@
 #include "mouth_rhythm.h"
 #include "doa_focus.h"
+#include "listen_rhythm.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -323,6 +324,7 @@ void audio_hardware_task(void* arg) {
                 {
                     if (rb_pcm_stream && rb_get_size(rb_pcm_stream) > 0) {
                         rb_reset(rb_pcm_stream);
+                        listen_vad(true);
                         doa_vad_start();
                         ESP_LOGW(TAG, "vad start !!!!!!!!!!!!!!!!!");
                         xEventGroupSetBits(hardware_event, HARDWARE_EVENT_VAD_START);
@@ -331,6 +333,7 @@ void audio_hardware_task(void* arg) {
                     }
                 }else if(uart_frame.buffer[0] == 2)
                 {
+                    listen_vad(false);
                     ESP_LOGW(TAG, "vad end !!!!!!!!!!!!!!!!!");
                     xEventGroupSetBits(hardware_event, HARDWARE_EVENT_VAD_END);
                 }

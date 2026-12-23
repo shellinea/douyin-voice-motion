@@ -1,6 +1,7 @@
 /*--------------------------------------------------*/
 /* runing_motor.c */
 #include "runing_motor.h"
+#include "listen_rhythm.h"
 #include "brow_rhythm.h"
 #include "esp_timer.h"
 #include <stdint.h>
@@ -478,7 +479,7 @@ static void update_silent_mode(void)
 
     /*--------- 5号舵机常规动作 ---------*/
     /* Let a final speech blink reopen before scheduling a random idle gesture. */
-    if (brow_owns_tail(esp_timer_get_time())) {
+    if (listen_active() || brow_owns_tail(esp_timer_get_time())) {
         motor_ctrl.silent.servo5_last = current_ms;
         if (!motor_ctrl.silent.servo5_interval) motor_ctrl.silent.servo5_interval = 2000;
     } else if (current_ms - motor_ctrl.silent.servo5_last >= motor_ctrl.silent.servo5_interval) {
