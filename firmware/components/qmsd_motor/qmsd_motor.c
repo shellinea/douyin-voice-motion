@@ -1,6 +1,8 @@
 #include "qmsd_motor.h"
 #include "mouth_rhythm.h"
+#include "brow_rhythm.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 #include <stdio.h>
 #include <string.h>
 #include "sdkconfig.h"
@@ -293,6 +295,40 @@ static bool focus_poll(void)
     return true;
 }
 
+/* ServoCtrl only, after queued commands. A user expression, reset or stop
+ * always wins. Both gestures are one-shot sequences ending at neutral. */
+static void apply_speech_brow(int64_t now_us)
+{
+    static brow_guard_t guard;
+    brow_kind_t kind = brow_take(now_us);
+    if (!kind) return;
+    Servo_status_t *s = &servo_status[4];
+    MotorState state = qmsd_motor_get_state();
+    bool tail = brow_is_blink(kind) &&
+                (state == MOTOR_STATE_SILENT_ING || state == MOTOR_STATE_IDLE) &&
+                brow_owns_tail(now_us);
+    if (s->need_clear || s->sequence.step_count || qmsd_motor_get_lock_status() ||
+        (state != MOTOR_STATE_PLAYER_ING && !tail) || !brow_allowed(&guard, kind, now_us))
+        return;
+
+    /* No rand() here: keep the jaw's random stream independent. */
+    brow_move_t mv = brow_pick(kind, esp_random());
+    if (!mv.pulse) return;
+    s->sequence = (ServoSequence_t){
+        .servo_num = 5, .step_count = 2, .direction = 1, .loop_times = 1,
+        .steps = {
+            {mv.pulse, mv.out_ms, mv.hold_ms, mv.pulse < BR_REST ? "SpeechBlink" : "SpeechBrow"},
+            {BR_REST, mv.back_ms, 0, "SpeechRest"}
+        }
+    };
+    brow_commit(&guard, kind, now_us, mv);
+#ifdef CONFIG_MOUTH_LAB
+    ESP_LOGI("jaw_lab", "brow t=%lld cue=%d pulse=%u out=%u hold=%u back=%u",
+             (long long)now_us, (int)kind, (unsigned)mv.pulse, (unsigned)mv.out_ms,
+             (unsigned)mv.hold_ms, (unsigned)mv.back_ms);
+#endif
+}
+
 static void servo_sequence_task(void* arg) 
 {
     static Servo_ctl_t rev_msg = {0};
@@ -379,6 +415,8 @@ static void servo_sequence_task(void* arg)
 #endif
             }
         }
+
+        apply_speech_brow(now_us);
 
         // 遍历所有舵机通道
         for (int i = 0; i < LEDC_PWM_NUMS; i++) 

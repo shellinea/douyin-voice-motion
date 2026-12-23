@@ -1,6 +1,8 @@
 /*--------------------------------------------------*/
 /* runing_motor.c */
 #include "runing_motor.h"
+#include "brow_rhythm.h"
+#include "esp_timer.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,9 +33,7 @@ typedef struct {
 
     struct {
         uint32_t servo2_last;        /* 2号舵机最后操作时间 */
-        uint32_t servo5_last;        /* 5号舵机最后操作时间 */
         uint32_t servo2_interval;    /* 2号舵机操作间隔 */
-        uint32_t servo5_interval;    /* 5号舵机操作间隔 */
         uint32_t servo3_4_last;      /* 3、4号舵机最后操作时间 */
         uint32_t servo3_4_interval;  /* 3、4号舵机操作间隔 */
     } player;
@@ -93,7 +93,6 @@ static const char* motor_state_to_string(MotorState state);     /* 状态名称�
 
 static uint16_t get_player_servo3_4_interval(void);             /* 说话状态3、4号舵机间隔 */
 static uint16_t get_player_servo2_interval(void);               /* 说话状态2号舵机间隔 */
-static uint16_t get_player_servo5_interval(void);               /* 说话状态5号舵机间隔 */
 static uint16_t get_silent_servo1_interval(void);               /* 静默状态1号舵机间隔 */
 static uint16_t get_silent_servo2_interval(void);               /* 静默状态2号舵机间隔 */
 static uint16_t get_silent_eye_interval(void);                  /* 静默状态眼球间隔 */
@@ -132,26 +131,6 @@ static uint16_t get_player_servo3_4_interval(void)
         return 3500; 
     } else if(rand_val <= 100) { 
         return 4000; 
-    }
-    return 2000;
-}
-static uint16_t get_player_servo5_interval(void)
-{
-    // 生成0-99范围的随机数（包含100个可能值）
-    uint8_t rand_val = rand() % 100; 
-    // 加权判断（避免浮点运算）
-    if(rand_val <= 15) {        
-        return 2000;
-    } else if(rand_val <= 35) { 
-        return 2500; 
-    } else if(rand_val <= 50) { 
-        return 3000; 
-    } else if(rand_val <= 65) { 
-        return 4000; 
-    } else if(rand_val <= 85) { 
-        return 4500; 
-    } else if(rand_val <= 100) { 
-        return 5000; 
     }
     return 2000;
 }
@@ -459,12 +438,7 @@ static void update_player_mode(void)
         motor_ctrl.player.servo2_interval = get_player_servo2_interval();
     }
 
-    /* 5号舵机随机间隔 */
-    if ((now - motor_ctrl.player.servo5_last) * portTICK_PERIOD_MS >= motor_ctrl.player.servo5_interval) {
-        servo5_action();
-        motor_ctrl.player.servo5_last = now;
-        motor_ctrl.player.servo5_interval = get_player_servo5_interval();
-    }
+    /* 5号舵机说话时由 ServoCtrl 按 PCM 重音、停顿驱动，静默仍用随机动作。 */
 }
 
 
@@ -503,7 +477,11 @@ static void update_silent_mode(void)
     }
 
     /*--------- 5号舵机常规动作 ---------*/
-    if (current_ms - motor_ctrl.silent.servo5_last >= motor_ctrl.silent.servo5_interval) {
+    /* Let a final speech blink reopen before scheduling a random idle gesture. */
+    if (brow_owns_tail(esp_timer_get_time())) {
+        motor_ctrl.silent.servo5_last = current_ms;
+        if (!motor_ctrl.silent.servo5_interval) motor_ctrl.silent.servo5_interval = 2000;
+    } else if (current_ms - motor_ctrl.silent.servo5_last >= motor_ctrl.silent.servo5_interval) {
         servo5_action();
         motor_ctrl.silent.servo5_last = current_ms;
         motor_ctrl.silent.servo5_interval = get_silent_servo5_interval();

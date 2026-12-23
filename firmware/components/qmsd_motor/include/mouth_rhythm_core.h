@@ -12,6 +12,7 @@ enum { MR_WINDOW_SAMPLES = 160, MR_ATTACK = 3, MR_PAUSE = 8,
 
 typedef struct {
     uint64_t energy, peak, floor_energy;
+    uint64_t window_energy;  /* read-only tap for the brow; not a gate input */
     uint16_t samples;
     uint8_t low_byte, quiet, consecutive, age;
     bool half_sample;
@@ -67,6 +68,7 @@ static inline bool mr_gate_push(mr_gate_t *g, uint8_t byte, mr_pose_t *next)
     g->energy += (uint32_t)(s * s);
     if (++g->samples != MR_WINDOW_SAMPLES) return false;
     const uint64_t e = g->energy;
+    g->window_energy = e;
     g->energy = 0;
     g->samples = 0;
     return mr_window(g, e, next);

@@ -15,6 +15,7 @@ ESP32-S3 语音机器人：抖音直播调度、现场语音对话与舵机动�
 | `mouth-v3` | 沿用 V2 时序和 RMS 阈值，只调整说话时的开合幅度。 |
 | `mouth-v3-doa` | 保留 V3 口型，增加逐句声源定位和眼球转向后的 2 秒停留。 |
 | `mouth-v3-stream` | 连续对话声源定位与 CI1306 流式升级。 |
+| `mouth-v4.1` | 播放侧按重音挑眉、停顿眨眼与轻音调节。 |
 
 V3 的 1 号舵机按口型选择脉宽：闭嘴 500/550/600 μs，微张 700/800 μs，张嘴 900/1000/1100/1200/1300 μs。音量不直接映射到行程。详见 [mouth_rhythm_pulse](firmware/components/qmsd_motor/qmsd_motor_expression.c)。
 
