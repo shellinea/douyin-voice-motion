@@ -25,10 +25,60 @@ static inline uint16_t doa_pulse_us(int degrees)
     return 700;
 }
 
-// The ServoCtrl task owns the timer. Repeated reports never extend the hold.
-static inline bool doa_blocks(eye_origin_t incoming, eye_origin_t horizontal,
+// One bounded reservation per VAD. Never aim using the preceding utterance.
+// Wake-up may also report an angle without a preceding VAD.
+enum { DOA_WAIT_MS = 900, DOA_CENTER_GRACE_MS = 35 };
+typedef struct {
+    uint32_t start, received, turn;
+    int angle;
+    bool awaiting, pending, moving;
+} doa_gate_t;
+
+static inline void doa_begin(doa_gate_t *g, uint32_t now)
+{
+    g->pending = false;
+    g->awaiting = true;
+    g->start = now;
+}
+
+static inline void doa_report(doa_gate_t *g, int angle, uint32_t now)
+{
+    if (!doa_pulse_us(angle)) return;
+    g->pending = true;
+    g->angle = angle;
+    g->received = now;
+}
+
+static inline bool doa_waiting(const doa_gate_t *g, uint32_t now)
+{
+    return (g->awaiting && now - g->start < DOA_WAIT_MS) ||
+           (g->pending && now - g->received < DOA_WAIT_MS) ||
+           (g->moving && now - g->turn < DOA_MOVE_MS);
+}
+
+static inline int doa_poll(doa_gate_t *g, uint32_t now, bool blocked)
+{
+    if (now - g->turn >= DOA_MOVE_MS) g->moving = false;
+    if (blocked || now - g->start >= DOA_WAIT_MS) g->awaiting = false;
+    if (blocked || now - g->received >= DOA_WAIT_MS) g->pending = false;
+    if (!g->pending) return -1;
+    // Wake-up sometimes reports centre just before the measured side angle.
+    if (doa_pulse_us(g->angle) == 1500 && now - g->received < DOA_CENTER_GRACE_MS)
+        return -1;
+    g->pending = g->awaiting = false;
+    g->moving = true;
+    g->turn = now;
+    return g->angle;
+}
+
+void doa_vad_start(void);
+void doa_report_angle(int angle);
+bool doa_defer_expression(void);
+
+// All eye control and reset requests share the hold. STOP bypasses this gate.
+static inline bool doa_blocks(uint8_t servo_num, eye_origin_t horizontal,
                               bool started, uint32_t now, uint32_t start, uint32_t duration)
 {
-    return incoming != EYE_EXPLICIT && horizontal == EYE_DOA &&
+    return (servo_num == 3 || servo_num == 4) && horizontal == EYE_DOA &&
            (!started || (uint32_t)(now - start) < duration);
 }

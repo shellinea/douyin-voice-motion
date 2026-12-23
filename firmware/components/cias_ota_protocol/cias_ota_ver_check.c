@@ -11,6 +11,7 @@
 #include "string.h"
 #include "cias_ota_ver_check.h"
 #include "cias_uart.h"
+extern void set_d1306_ver_flag(bool flag);
 #include "audio_hardware.h"
 
 #define TAG "cias_ota_ver_check"
@@ -27,6 +28,10 @@ static bool check_memory_sufficient(size_t required_size, const char* operation)
     return true;
 }
 
+// After a failed transfer, query the running image once without scheduling
+// another automatic reboot. A subsequent manual boot can try again.
+#define D1306_DOA_RECHECK 3
+static bool recheck_only;
 bool d1306_ota_check(partition_table_t *partition_table) 
 {
     if (partition_table == NULL) {
@@ -68,27 +73,15 @@ bool d1306_ota_check(partition_table_t *partition_table)
 
     ESP_LOGI(TAG, "patitiontablechecksum = %u",   partition_table->patitiontablechecksum);
     
-    // A validated DOA companion must not be replaced by the legacy V3 OTA.
     if (d1306_is_doa_v202(partition_table)) {
-        ESP_LOGI(TAG, "version match: D1306 DOA 2.0.2");
+        ESP_LOGI(TAG, "D1306 DOA 2.0.2 already installed");
         return false;
     }
-    // 版本比较逻辑
-    if(partition_table->user_code1_offset != USER_CODE1_OFFSET || partition_table->user_code1_crc != USER_CODE1_CRC ||
-       partition_table->user_code2_offset != USER_CODE2_OFFSET || partition_table->user_code2_crc != USER_CODE2_CRC ||
-       partition_table->asr_cmd_model_offset != ASR_CMD_MODEL_OFFSET || partition_table->asr_cmd_model_crc != ASR_CMD_MODEL_CRC ||
-       partition_table->dnn_model_offset != DNN_MODEL_OFFSET || partition_table->dnn_model_crc != DNN_MODEL_CRC ||
-       partition_table->voice_offset != VOICE_OFFSET || partition_table->voice_crc != VOICE_CRC ||
-       partition_table->user_file_offset != USER_FILE_OFFSET || partition_table->user_file_crc != USER_FILE_CRC)
-    {
-        ESP_LOGI(TAG, "version mismatch");
-        return true;
-    }
-    else
-    {
-        ESP_LOGI(TAG, "version match");
+    if (!d1306_can_migrate(partition_table)) {
+        ESP_LOGW(TAG, "Unrecognized D1306 image, skipping automatic migration");
         return false;
     }
+    return !recheck_only && FIRMWARE_URL[0];
 }
 // ota结束音频播放标志
 bool ota_completed_ing = false;
@@ -103,6 +96,14 @@ void check_version_mismatch_flag(void)
     // 记录初始内存状态
     uint32_t initial_free_heap = esp_get_free_heap_size();
     ESP_LOGI(TAG, "Initial free heap: %lu bytes", initial_free_heap);
+
+    // An unconfigured test build must never download the previous release.
+    if (FIRMWARE_URL[0] == '\0') {
+        ESP_LOGE(TAG, "D1306 OTA URL not configured; automatic update disabled");
+        cias_uart_set_ota_flag(false);
+        set_d1306_ver_flag(true);
+        return;
+    }
 
     // 检查OTA完成标志
     err = storage_nvs_read_u8("ota_completed", &ota_completed);
@@ -143,12 +144,18 @@ void check_version_mismatch_flag(void)
     err = storage_nvs_read_u8("ver_mismatch", &version_mismatch);
     if (err == ESP_OK) 
     {
-        if (version_mismatch == 1)
+        if (version_mismatch == D1306_DOA_RECHECK) {
+            recheck_only = true;
+            ESP_LOGW(TAG, "D1306 OTA recovery: query only for this boot");
+            storage_nvs_write_u8("ver_mismatch", 0);
+        }
+        if (version_mismatch == D1306_DOA_PENDING)
         {
             ESP_LOGI(TAG, "Version mismatch detected from previous boot");
             
             // 检查是否有足够内存执行OTA
             if (!check_memory_sufficient(40000, "OTA update")) {
+                set_d1306_ver_flag(true);
                 ESP_LOGW(TAG, "Insufficient memory for OTA update, will try again later");
                 return;
             }
@@ -156,12 +163,19 @@ void check_version_mismatch_flag(void)
             // 使用FIRMWARE_URL宏
             ESP_LOGI(TAG, "Using firmware URL: %s", FIRMWARE_URL);
             // 设置OTA标志
-            cias_uart_set_ota_flag(true);
+            // Switch UART only after verifying the first HTTPS packet.
+            cias_uart_set_ota_flag(false);
             
             // 清空UART缓冲区，确保没有干扰数据
             cias_uart_clear_buffer();
 
             // 添加重试逻辑
+            // Arm recovery before transfer so even an unexpected reset is bounded.
+            if (storage_nvs_write_u8("ver_mismatch", D1306_DOA_RECHECK) != ESP_OK) {
+                ESP_LOGE(TAG, "Cannot persist OTA recovery flag; deferring update");
+                set_d1306_ver_flag(true);
+                return;
+            }
             bool ota_success = false;
             int retry_count = 0;
             const int max_retries = 3;  // 最多重试3次
@@ -228,11 +242,18 @@ void check_version_mismatch_flag(void)
                     }
                 } else {
                     ESP_LOGE(TAG, "Failed to initialize OTA");
+                    ++retry_count;
                 }
             }
             if(retry_count >= max_retries)
             {
-                ESP_LOGE(TAG, "D1306 OTA Failed!!!!");
+                ESP_LOGE(TAG, "D1306 OTA retries exhausted");
+                if (!cias_uart_get_ota_flag()) {
+                    // No transfer started. Normal boot can continue.
+                    storage_nvs_write_u8("ver_mismatch", 0);
+                    set_d1306_ver_flag(true);
+                    return;
+                }
                 // 复位
                 ESP_LOGI(TAG, "Restarting system...");
                 extern void set_restart_need_press(int need_press);

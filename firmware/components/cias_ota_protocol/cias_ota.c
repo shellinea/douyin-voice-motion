@@ -15,42 +15,19 @@
 #include "cias_crc.h"
 #include "esp_http_client.h"
 #include "qmsd_utils.h"
+#include "esp_crt_bundle.h"
+#include "mbedtls/sha256.h"
+#include "d1306_packets.h"
 
 static const char *TAG = "CIAS_OTA";
 
-static uint32_t file_size;
+
 static uint32_t pkg_count;
 
 static cias_ota_pack_t ota_pack;
 static uint8_t ota_payload_data[OTA_PACK_LENGTH + 2];
-static uint8_t ota_uart_send_data[OTA_PACK_LENGTH + 8];
+static uint8_t ota_uart_send_data[sizeof ota_payload_data + 8];
 
-// 添加内存检查工具函数
-static void check_memory(const char* checkpoint) {
-    uint32_t free_heap = esp_get_free_heap_size();
-    if (free_heap < MIN_HEAP_FOR_HTTP) {
-        ESP_LOGW(TAG, "Low memory at %s: %lu bytes free", checkpoint, free_heap);
-        
-        // 添加主动措施
-        if (free_heap < MIN_HEAP_WARNING) {
-            ESP_LOGW(TAG, "Very low memory, pausing to allow resource cleanup");
-            vTaskDelay(pdMS_TO_TICKS(200)); // 让出CPU时间给其他任务
-            
-            // 检查内存是否有所恢复
-            uint32_t new_free_heap = esp_get_free_heap_size();
-            ESP_LOGI(TAG, "Memory after pause: %lu bytes (change: %ld bytes)", 
-                     new_free_heap, (int32_t)(new_free_heap - free_heap));
-            
-            // 如果内存依然极低，采取更激进的措施
-            if (new_free_heap < MIN_HEAP_WARNING / 2) {
-                ESP_LOGW(TAG, "Critical memory situation, extended pause");
-                vTaskDelay(pdMS_TO_TICKS(1000)); // 更长的延迟
-            }
-        }
-    }
-}
-
-// 优化日志宏，减少不必要的日志输出
 #define OTA_DEBUG_LOG(fmt, ...) do { \
     if (DEBUG_LOG) { \
         ESP_LOGI(TAG, fmt, ##__VA_ARGS__); \
@@ -104,7 +81,8 @@ int cias_ota_send_package(void)
     int payload_len = ota_pack.len0 * 256 + ota_pack.len1 - 4;
     
     // 清空发送缓冲区
-    memset(ota_uart_send_data, 0, OTA_PACK_LENGTH + 8);
+    if (payload_len < 0 || (size_t)payload_len > sizeof ota_payload_data) return -1;
+    memset(ota_uart_send_data, 0, sizeof ota_uart_send_data);
     
     // 复制包头
     memcpy(ota_uart_send_data, &ota_pack, 5);
@@ -214,7 +192,12 @@ bool cias_ota_recv_ack(uint32_t timeout_ms, uint8_t recv_msg_type, uint8_t *recv
             }
             
             // 验证应答包
-            if (!verify_ota_ack(recv_buffer, recv_msg_type)) {
+            if (read_len < 8 || recv_buffer[2] != 0 || recv_buffer[3] < 4 ||
+                recv_buffer[3] > 14 || read_len != recv_buffer[3] + 4 ||
+                (recv_msg_type == MSG_TYPE_OTA_DATA && recv_buffer[3] < 9) ||
+                (recv_msg_type == MSG_TYPE_OTA_VERSION && recv_buffer[3] < 7) ||
+                !verify_ota_ack(recv_buffer, recv_msg_type)) {
+                if (esp_timer_get_time() / 1000 - start_time > timeout_ms) return false;
                 ESP_LOGW(TAG, "ACK verification failed, continuing to next attempt");
                 continue;  // 验证失败，继续等待下一个数据包
             }
@@ -300,7 +283,7 @@ bool cias_ota_check_version(void)
  */
 bool cias_ota_finish(void)
 {
-    uint8_t recv_payload_data[10];
+    uint8_t recv_payload_data[10] = {0};
     
     ESP_LOGI(TAG, "Finishing OTA update");
     
@@ -308,14 +291,15 @@ bool cias_ota_finish(void)
     cias_ota_data_finish();
     
     // 发送完成包
-    cias_ota_send_package();
+    if (cias_ota_send_package() != 0) return false;
     
     // 接收应答，使用完成阶段专用超时值
-    if (cias_ota_recv_ack(OTA_FINISH_TIMEOUT_MS, MSG_TYPE_OTA_FINISH, recv_payload_data)) {
+    if (cias_ota_recv_ack(OTA_FINISH_TIMEOUT_MS, MSG_TYPE_OTA_FINISH, recv_payload_data) &&
+        recv_payload_data[0] == 1) {
             ESP_LOGI(TAG, "OTA update successful");
             return true;
     } else {
-        ESP_LOGE(TAG, "No response to OTA finish");
+        ESP_LOGE(TAG, "Missing or negative OTA finish ACK");
     }
     
     return false;
@@ -477,563 +461,150 @@ static void cias_ota_data_transport(const uint8_t *data, uint16_t size, uint16_t
     OTA_DEBUG_LOG("  Final CRC: 0x%04X (0x%02X 0x%02X)", crc, crc / 256, crc % 256);
 }
 
-/**
- * @brief HTTP事件处理函数
- */
-static esp_err_t http_event_handler(esp_http_client_event_t *evt)
+typedef struct {
+    esp_http_client_handle_t client;
+    const char *url;
+    uint32_t cursor;
+} ota_stream_t;
+
+static void stream_close(ota_stream_t *s)
 {
-    switch (evt->event_id) {
-        case HTTP_EVENT_ERROR:
-            ESP_LOGE(TAG, "HTTP_EVENT_ERROR");
-            break;
-        case HTTP_EVENT_ON_CONNECTED:
-            ESP_LOGI(TAG, "HTTP_EVENT_ON_CONNECTED");
-            break;
-        case HTTP_EVENT_HEADER_SENT:
-            OTA_DEBUG_LOG("HTTP_EVENT_HEADER_SENT");
-            break;
-        case HTTP_EVENT_ON_HEADER:
-            // 只记录关键头部信息，减少日志量
-            if (strcasecmp(evt->header_key, "Content-Length") == 0) {
-                ESP_LOGI(TAG, "Content-Length: %s", evt->header_value);
-            }
-            break;
-        case HTTP_EVENT_ON_DATA:
-            // 减少数据接收日志，降低日志处理开销
-            break;
-        case HTTP_EVENT_ON_FINISH:
-            ESP_LOGI(TAG, "HTTP_EVENT_ON_FINISH");
-            break;
-        case HTTP_EVENT_DISCONNECTED:
-            ESP_LOGI(TAG, "HTTP_EVENT_DISCONNECTED");
-            break;
-        case HTTP_EVENT_REDIRECT:
-            ESP_LOGI(TAG, "HTTP_EVENT_REDIRECT");
-            break;
-    }
-    return ESP_OK;
+    if (s->client) esp_http_client_cleanup(s->client);
+    s->client = NULL;
 }
 
-/**
- * @brief 开始从URL下载并OTA升级过程，使用流式处理方式
- * 
- * @param firmware_url 固件下载URL (HTTP/HTTPS)
- * @return true 升级成功
- * @return false 升级失败
- */
+static bool stream_open(ota_stream_t *s, uint32_t offset)
+{
+    stream_close(s);
+    esp_http_client_config_t cfg = {
+        .url = s->url, .timeout_ms = HTTP_READ_TIMEOUT_MS,
+        .buffer_size = HTTP_BUFFER_SIZE, .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    s->client = esp_http_client_init(&cfg);
+    if (!s->client) return false;
+    char range[32];
+    snprintf(range, sizeof range, "bytes=%lu-", (unsigned long)offset);
+    if (esp_http_client_set_header(s->client, "Accept-Encoding", "identity") != ESP_OK ||
+        esp_http_client_set_header(s->client, "Range", range) != ESP_OK ||
+        esp_http_client_open(s->client, 0) != ESP_OK) return false;
+    int64_t length = esp_http_client_fetch_headers(s->client);
+    int status = esp_http_client_get_status_code(s->client);
+    if (status != 206 || length != D1306_IMAGE_SIZE - offset) {
+        ESP_LOGE(TAG, "Bad OTA range %s: HTTP %d, length %lld", range, status, (long long)length);
+        return false;
+    }
+    s->cursor = offset;
+    return true;
+}
+
+// Reuse the connection for sequential packets. The D1306 may skip partitions
+// or request an earlier block; a short read must never advance the packet ID.
+static bool stream_packet(ota_stream_t *s, uint16_t id, uint8_t *buffer, size_t count)
+{
+    if (id >= sizeof packet_sha256 / sizeof packet_sha256[0]) return false;
+    const uint32_t offset = OTA_INVALID_HEAD_LENGTH + (uint32_t)id * OTA_PACK_LENGTH;
+    for (int attempt = 0; attempt < HTTP_RETRY_COUNT; ++attempt) {
+        if ((s->client && s->cursor == offset) || stream_open(s, offset)) {
+            size_t used = 0;
+            while (used < count) {
+                int n = esp_http_client_read(s->client, (char *)buffer + used, count - used);
+                if (n <= 0) break;
+                used += n;
+            }
+            if (used == count) {
+                uint8_t digest[32];
+                if (mbedtls_sha256(buffer, count, digest, 0) != 0 ||
+                    memcmp(digest, packet_sha256[id], sizeof digest)) {
+                    ESP_LOGE(TAG, "SHA256 mismatch for D1306 packet %u", id);
+                    return false;
+                }
+                s->cursor = offset + count;
+                return true;
+            }
+        }
+        stream_close(s);
+        ESP_LOGW(TAG, "D1306 download interrupted at packet %u (attempt %d)", id, attempt + 1);
+    }
+    return false;
+}
+
 bool cias_ota_start_update_from_url(const char *firmware_url)
 {
-    ESP_LOGI(TAG, "Starting OTA update from URL: %s", firmware_url);
-    
-    // 打印初始内存状态
-    ESP_LOGI(TAG, "Initial free heap: %lu bytes", esp_get_free_heap_size());
-    
-    uint8_t* data_buffer = NULL;
-    uint8_t* temp_buffer = NULL;
-    esp_http_client_handle_t client = NULL;
-    bool ret = false;
-    
-    // 优先尝试使用PSRAM分配缓冲区
-    bool using_spiram = false;
-    data_buffer = (uint8_t*)heap_caps_malloc(OTA_DATA_BUFFER_SIZE, MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
-    if (data_buffer != NULL) {
-        using_spiram = true;
-    } else {
-        // 如果PSRAM不可用，使用普通堆内存
-        data_buffer = (uint8_t*)qmsd_malloc(OTA_DATA_BUFFER_SIZE);
-    }
-    
-    // 只在需要时才分配temp_buffer，节省内存
-    temp_buffer = (uint8_t*)qmsd_malloc(1024); // 减小temp_buffer大小为1KB
-    
-    if(data_buffer == NULL || temp_buffer == NULL) 
-    {
-        ESP_LOGE(TAG, "Failed to allocate memory for data buffer");
-        goto cleanup;
-    }
+    if (!firmware_url || strncmp(firmware_url, "https://", 8) || !ota_pack.data) return false;
+    const uint32_t payload_size = D1306_IMAGE_SIZE - OTA_INVALID_HEAD_LENGTH;
+    const uint32_t packets = (payload_size + OTA_PACK_LENGTH - 1) / OTA_PACK_LENGTH;
+    ota_stream_t stream = {.url = firmware_url};
+    uint8_t *buffer = qmsd_malloc(OTA_PACK_LENGTH);
+    if (!buffer) return false;
+    bool ok = false;
+    // Verify the first payload packet before switching away from normal audio.
+    if (!stream_packet(&stream, 0, buffer, OTA_PACK_LENGTH)) goto done;
+    uint8_t version[3] = {buffer[0x92], buffer[0x91], buffer[0x90]};
+    cias_uart_set_ota_flag(true);
+    cias_uart_clear_buffer();
+    if (!enter_ota_mode()) goto done;
+    vTaskDelay(pdMS_TO_TICKS(1000));
 
-    uint8_t version_info[3] = {1, 0, 0}; // 默认版本号
-    bool version_extracted = false;
-    uint32_t total_bytes_read = 0;
-    uint16_t packet_id = 0;
-    uint8_t recv_payload_data[10];
-    
-    // 检查参数
-    if (firmware_url == NULL) 
-    {
-        ESP_LOGE(TAG, "Firmware URL is NULL");
-        goto cleanup;
-    }
-    
-    // 检查是否已初始化
-    if (ota_pack.data == NULL) 
-    {
-        ESP_LOGE(TAG, "OTA not initialized");
-        goto cleanup;
-    }
-    
-    // 发送进入OTA模式命令
-    if (!enter_ota_mode()) 
-    {
-        ESP_LOGE(TAG, "Failed to enter OTA mode");
-        goto cleanup;
-    }
-#if 0
-    // 检查从机版本
-    if (!cias_ota_check_version()) {
-        ESP_LOGE(TAG, "Failed to check slave version");
-        goto cleanup;
-    }
-#endif
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-    
-    // 处理HTTP/HTTPS URL
-    esp_http_client_config_t config = 
-    {
-        .url = firmware_url,
-        .event_handler = http_event_handler,
-        .timeout_ms = HTTP_CONNECT_TIMEOUT_MS,  // 使用连接超时常量
-        .buffer_size = 2048,  // 减小HTTP缓冲区大小
-        .buffer_size_tx = 1024,  // 减小发送缓冲区大小
-        .disable_auto_redirect = false,
-        .keep_alive_enable = true,   
-        .max_redirection_count = 5,       // 限制重定向次数
-        .skip_cert_common_name_check = true,
-        .crt_bundle_attach = NULL,
-    };
-    
-    client = esp_http_client_init(&config);
-    if (client == NULL) 
-    {
-        ESP_LOGE(TAG, "Failed to initialize HTTP client");
-        goto cleanup;
-    }
-
-    // 设置HTTP头部，减少内存使用
-    esp_http_client_set_header(client, "Connection", "close");
-    esp_http_client_set_header(client, "Accept-Encoding", "identity");  // 禁用压缩
-    
-    // 打开HTTP连接
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) 
-    {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", esp_err_to_name(err));
-        goto cleanup;
-    }
-    
-    // 设置头部获取超时
-    esp_http_client_set_timeout_ms(client, HTTP_HEADER_TIMEOUT_MS);
-    
-    // 获取内容长度
-    file_size = esp_http_client_fetch_headers(client);
-    if (file_size <= 0) 
-    {
-        ESP_LOGE(TAG, "Failed to get firmware size from HTTP headers");
-        goto cleanup;
-    }
-    
-    // 恢复为普通读取超时
-    esp_http_client_set_timeout_ms(client, HTTP_READ_TIMEOUT_MS);
-    
-    ESP_LOGI(TAG, "Firmware size from HTTP: %lu bytes", file_size);
-
-    // 计算实际需要传输的固件大小（减去无效头部）
-    uint32_t actual_firmware_size = file_size - OTA_INVALID_HEAD_LENGTH;
-    if (actual_firmware_size <= 0) 
-    {
-        ESP_LOGE(TAG, "Invalid firmware size after removing header");
-        goto cleanup;
-    }
-
-    // 跳过无效的头部数据 - 使用较小的buffer避免内存消耗
-    uint32_t bytes_to_skip = OTA_INVALID_HEAD_LENGTH;
-    while (bytes_to_skip > 0) 
-    {
-        uint32_t skip_size = bytes_to_skip > 1024 ? 1024 : bytes_to_skip;
-        int read_len = esp_http_client_read(client, (char *)temp_buffer, skip_size);
-        if (read_len <= 0) 
-        {
-            ESP_LOGE(TAG, "Failed to skip invalid header data");
-            goto cleanup;
-        }
-        bytes_to_skip -= read_len;
-        
-        // 检查内存状况
-        check_memory("skipping_header");
-        
-        // 暂停一下，让其他任务有机会运行
-        if (bytes_to_skip > 10000) {
-            vTaskDelay(pdMS_TO_TICKS(5));
-        }
-    }
-    ESP_LOGI(TAG, "Skipped %d bytes of invalid header data", OTA_INVALID_HEAD_LENGTH);
-
-    // 尝试从固件中提取版本信息
-    int bytes_read = 0;
-    if (actual_firmware_size > 0x90 + 3) 
-    {
-        // 读取足够的数据以包含版本信息区域
-        bytes_read = esp_http_client_read(client, (char *)data_buffer, OTA_PACK_LENGTH); 
-        
-        if (bytes_read > 0x90 + 4) { // 确保读取了足够的数据
-            // 从固件数据中提取版本信息
-            version_info[0] = data_buffer[0x90 + 2]; // major
-            version_info[1] = data_buffer[0x90 + 1]; // minor
-            version_info[2] = data_buffer[0x90];     // patch
-            
-            // 验证版本号是否合理（避免全0或全FF的情况）
-            if ((version_info[0] == 0 && version_info[1] == 0 && version_info[2] == 0) ||
-                (version_info[0] == 0xFF && version_info[1] == 0xFF && version_info[2] == 0xFF)) {
-                ESP_LOGW(TAG, "Invalid version info detected, using default version");
-                version_extracted = false;
-            } else {
-                version_extracted = true;
-                ESP_LOGI(TAG, "成功从网络固件提取版本号: %d.%d.%d", 
-                         version_info[0], version_info[1], version_info[2]);
-            }
-        } else {
-            ESP_LOGW(TAG, "无法读取足够的数据提取版本号，使用默认版本");
-        }
-    } else {
-        ESP_LOGW(TAG, "固件大小不足以包含版本信息，使用默认版本");
-    }
-    
-    // 计算包数量
-    pkg_count = actual_firmware_size / OTA_PACK_LENGTH;
-    if (actual_firmware_size % OTA_PACK_LENGTH) 
-    {
-        pkg_count++;
-    }
-    ESP_LOGI(TAG, "计算传输包数量: %lu", pkg_count);
-    
-    // 发送OTA开始命令 - 传入版本信息和实际固件大小
-    if (!cias_ota_data_start(actual_firmware_size, version_extracted ? version_info : NULL)) 
-    {
-        ESP_LOGE(TAG, "Failed to prepare OTA start command");
-        goto cleanup;
-    }
-    
-    int retry_count = OTA_MAX_RETRIES;
-    bool start_success = false;
-
-    while(retry_count-- && !start_success) 
-    {
-        if (cias_ota_send_package() != 0) 
-        {
-            ESP_LOGW(TAG, "Failed to send OTA start command, retrying... (%d attempts left)", retry_count);
-            if (retry_count <= 0) {
-                ESP_LOGE(TAG, "Failed to send OTA start command after multiple attempts");
-                goto cleanup;
-            }
-            vTaskDelay(pdMS_TO_TICKS(OTA_RETRY_INTERVAL_MS));
-            continue;
-        }
-        
-        // 接收开始应答
-        if (cias_ota_recv_ack(OTA_RECV_TIMEOUT_MS, MSG_TYPE_OTA_START, recv_payload_data)) {
-            start_success = true;
-            ESP_LOGI(TAG, "OTA start command acknowledged successfully");
+    pkg_count = packets;
+    if (!cias_ota_data_start(payload_size, version)) goto done;
+    uint8_t ack[10];
+    bool acknowledged = false;
+    for (int retry = 0; retry < OTA_MAX_RETRIES; ++retry) {
+        if (cias_ota_send_package() == 0 &&
+            cias_ota_recv_ack(OTA_RECV_TIMEOUT_MS, MSG_TYPE_OTA_START, ack)) {
+            acknowledged = true;
             break;
-        } else {
-            ESP_LOGW(TAG, "Failed to receive OTA start ACK, retrying... (%d attempts left)", retry_count);
         }
+        vTaskDelay(pdMS_TO_TICKS(OTA_RETRY_INTERVAL_MS));
     }
-    
-    if (!start_success) 
-    {
-        ESP_LOGE(TAG, "Failed to start OTA after %d attempts", OTA_MAX_RETRIES);
-        goto cleanup;
-    }
-    
-    // 发送第一包数据
-    cias_ota_data_transport(data_buffer, bytes_read, packet_id);
-    if (cias_ota_send_package() != 0) 
-    {
-        ESP_LOGE(TAG, "Failed to send first OTA data package");
-        goto cleanup;
-    }
-    
-    // 接收数据包应答
-    if (!cias_ota_recv_ack(OTA_RECV_TIMEOUT_MS, MSG_TYPE_OTA_DATA, recv_payload_data)) 
-    {
-        //重新发一次
-        cias_ota_data_transport(data_buffer, bytes_read, packet_id);
-        if (cias_ota_send_package() != 0) 
-        {
-            ESP_LOGE(TAG, "Failed to send first OTA data package");
-            goto cleanup;
+    if (!acknowledged) goto done;
+    uint16_t id = 0;
+    uint32_t sent = 0;
+    int64_t started = esp_timer_get_time();
+    while (id < packets) {
+        if (esp_timer_get_time() - started > 600000000LL) goto done;
+        if (++sent > packets * 2 + 32) {
+            ESP_LOGE(TAG, "Stream transfer did not converge");
+            goto done;
         }
-        if (!cias_ota_recv_ack(OTA_RECV_TIMEOUT_MS, MSG_TYPE_OTA_DATA, recv_payload_data)) 
-        {
-            ESP_LOGE(TAG, "Failed to receive first OTA data ACK");
-            goto cleanup;
-        }
-    }
-    
-    // 检查应答状态和数据包ID
-    if ((recv_payload_data[0] != 1) || 
-        (recv_payload_data[1] != packet_id/256) || 
-        (recv_payload_data[2] != packet_id%256)) 
-    {
-        ESP_LOGE(TAG, "First OTA data ACK error: status=%d, expected packet_id=%d, got=%d", 
-                 recv_payload_data[0], packet_id, 
-                 (recv_payload_data[1] * 256) + recv_payload_data[2]);
-        goto cleanup;
-    }
-    
-    // 更新包ID和已读取字节数
-    packet_id = (recv_payload_data[3] * 256) + recv_payload_data[4];
-    total_bytes_read = bytes_read;
-    
-    ESP_LOGI(TAG, "First packet sent successfully, next packet ID: %d", packet_id);
-    
-    // 打印进度
-    ESP_LOGI(TAG, "Starting firmware download and transfer...");
-    ESP_LOGI(TAG, "Actual firmware size: %lu bytes, total packages: %lu", 
-            actual_firmware_size, pkg_count);
-    
-    // 添加下载超时机制
-    uint32_t download_start_time = esp_timer_get_time() / 1000;
-    uint32_t download_timeout_ms = HTTP_DOWNLOAD_TIMEOUT_MS; // 使用下载超时常量
-    uint32_t last_progress_time = download_start_time;
-    uint32_t current_time;
-    uint32_t last_memory_check_time = download_start_time;
-    
-    // 使用包计数而不是字节数作为循环条件
-    while (packet_id < pkg_count) 
-    {
-        // 检查是否超时
-        current_time = esp_timer_get_time() / 1000;
-        if (current_time - download_start_time > download_timeout_ms) 
-        {
-            ESP_LOGE(TAG, "Download timeout after %lu ms", download_timeout_ms);
-            goto cleanup;
-        }
-        
-        // 每30秒打印一次当前状态和内存使用情况
-        if (current_time - last_progress_time > 30000) 
-        {
-            ESP_LOGI(TAG, "Download status: package %d/%lu (%.1f%%), free heap: %lu bytes", 
-                     packet_id, pkg_count, 
-                     (float)packet_id * 100 / pkg_count,
-                     esp_get_free_heap_size());
-            last_progress_time = current_time;
-        }
-        
-        // 每10秒检查一次内存状况
-        if (current_time - last_memory_check_time > 10000) {
-            check_memory("download_loop");
-            last_memory_check_time = current_time;
-            
-            // 如果内存不足，暂停一下让其他任务释放资源
-            if (esp_get_free_heap_size() < 15000) {
-                ESP_LOGW(TAG, "Low memory detected, pausing briefly");
-                vTaskDelay(pdMS_TO_TICKS(100));
+        uint32_t offset = (uint32_t)id * OTA_PACK_LENGTH;
+        size_t count = payload_size - offset;
+        if (count > OTA_PACK_LENGTH) count = OTA_PACK_LENGTH;
+        if (sent > 1 && !stream_packet(&stream, id, buffer, count))
+            goto done;
+        cias_ota_data_transport(buffer, count, id);
+        acknowledged = false;
+        for (int retry = 0; retry < OTA_MAX_RETRIES; ++retry) {
+            if (cias_ota_send_package() == 0 &&
+                cias_ota_recv_ack(OTA_RECV_TIMEOUT_MS, MSG_TYPE_OTA_DATA, ack)) {
+                acknowledged = true;
+                break;
             }
         }
-        
-        // 从HTTP下载数据
-        bytes_read = esp_http_client_read(client, (char *)data_buffer, OTA_PACK_LENGTH);
-        
-        if (bytes_read <= 0) 
-        {
-            if (bytes_read == 0) 
-            {
-                // 读取完成，检查是否真的下载完毕
-                ESP_LOGI(TAG, "HTTP read returned 0 bytes, download might be complete");
-                ESP_LOGI(TAG, "Downloaded packages: %d/%lu (%.1f%%)", 
-                         packet_id, pkg_count, 
-                         (float)packet_id * 100 / pkg_count);
-                
-                // 如果已下载超过95%的数据，认为下载完成
-                if (packet_id >= pkg_count * 0.95) 
-                {
-                    ESP_LOGW(TAG, "Downloaded more than 95%% of expected packages, considering complete");
-                    break;
-                }
-                
-                // 否则等待更多数据
-                vTaskDelay(pdMS_TO_TICKS(100));
-                continue;
-            }
-            
-            ESP_LOGE(TAG, "HTTP read error: %d", bytes_read);
-            goto cleanup;
+        if (!acknowledged || ack[0] != 1 || ((uint16_t)ack[1] << 8 | ack[2]) != id) {
+            ESP_LOGE(TAG, "Streamed packet %u rejected or timed out", id);
+            goto done;
         }
-        
-        // 构造数据包
-        cias_ota_data_transport(data_buffer, bytes_read, packet_id);
-        
-        // 发送数据包
-        if (cias_ota_send_package() != 0) 
-        {
-            ESP_LOGE(TAG, "Failed to send OTA data package");
-            goto cleanup;
+        uint16_t next = (uint16_t)ack[3] << 8 | ack[4];
+        // D1306 get_ota_partition_status returns count + 1 when no
+        // partitions remain, including after a partially completed upgrade.
+        if (next == packets + 1U) {
+            ESP_LOGI(TAG, "D1306 OTA complete marker %u (count %lu)", next, packets);
+            break;
         }
-        
-        // 接收数据包应答
-        if (!cias_ota_recv_ack(OTA_RECV_TIMEOUT_MS, MSG_TYPE_OTA_DATA, recv_payload_data)) 
-        {
-            ESP_LOGE(TAG, "Failed to receive OTA data ACK for packet %d", packet_id);
-            
-            // 重试一次发送
-            ESP_LOGI(TAG, "Retrying to send package %d", packet_id);
-            if (cias_ota_send_package() != 0) 
-            {
-                ESP_LOGE(TAG, "Failed to resend OTA data package");
-                goto cleanup;
-            }
-            // 再次尝试接收应答
-            if (!cias_ota_recv_ack(OTA_RECV_TIMEOUT_MS, MSG_TYPE_OTA_DATA, recv_payload_data)) 
-            {
-                ESP_LOGE(TAG, "Failed to receive OTA data ACK after retry");
-                goto cleanup;
-            }
+        if (next > packets) {
+            ESP_LOGE(TAG, "Invalid OTA next packet %u (count %lu)", next, packets);
+            goto done;
         }
-        
-        // 检查应答状态和数据包ID
-        if ((recv_payload_data[0] != 1) || 
-            (recv_payload_data[1] != packet_id/256) || 
-            (recv_payload_data[2] != packet_id%256)) 
-        {
-            ESP_LOGE(TAG, "OTA data ACK error: status=%d, expected packet_id=%d, got=%d", 
-                     recv_payload_data[0], packet_id, 
-                     (recv_payload_data[1] * 256) + recv_payload_data[2]);
-            goto cleanup;
-        }
-        
-        // 更新包ID和已读取字节数 - 从ACK中获取下一个包ID
-        packet_id = (recv_payload_data[3] * 256) + recv_payload_data[4];
-        OTA_DEBUG_LOG("Next packet ID from device: %d", packet_id);
-        
-        total_bytes_read += bytes_read;
-        
-        // 打印进度 - 减少进度日志，只打印10%的倍数
-        if (packet_id % (pkg_count / 10 + 1) == 0) 
-        {
-            ESP_LOGI(TAG, "OTA progress: %.1f%% (%d/%lu packages, %lu bytes)", 
-                    (float)packet_id * 100 / pkg_count,
-                    packet_id, pkg_count, total_bytes_read);
-        }
-        
-        // 检查下一个包ID是否需要重新定位
-        if (packet_id != total_bytes_read / OTA_PACK_LENGTH) 
-        {
-            ESP_LOGI(TAG, "Next packet ID %d is not sequential (expected %lu)", 
-                    packet_id, total_bytes_read / OTA_PACK_LENGTH);
-            
-            // 释放旧的HTTP客户端资源
-            if (client != NULL) {
-                esp_http_client_close(client);
-                esp_http_client_cleanup(client);
-                client = NULL;
-            }
-            
-            // 允许系统执行其他任务，释放资源
-            vTaskDelay(pdMS_TO_TICKS(100));
-            
-            // 检查内存状况
-            check_memory("reconnect_http");
-            
-            // 重新初始化HTTP客户端
-            client = esp_http_client_init(&config);
-            if (client == NULL) 
-            {
-                ESP_LOGE(TAG, "Failed to reinitialize HTTP client");
-                goto cleanup;
-            }
-            
-            // 计算所需的HTTP Range偏移量
-            uint32_t seek_offset = OTA_INVALID_HEAD_LENGTH + (packet_id * OTA_PACK_LENGTH);
-            
-            // 设置HTTP Range头，从偏移量开始
-            char range_header[64];
-            snprintf(range_header, sizeof(range_header), "bytes=%lu-", seek_offset);
-            esp_http_client_set_header(client, "Range", range_header);
-            esp_http_client_set_header(client, "Connection", "close");
-            esp_http_client_set_header(client, "Accept-Encoding", "identity");
-            
-            ESP_LOGI(TAG, "Setting HTTP Range: %s", range_header);
-            
-            // 使用重连专用超时
-            esp_http_client_set_timeout_ms(client, HTTP_RECONNECT_TIMEOUT_MS);
-            
-            // 重新打开HTTP连接
-            err = esp_http_client_open(client, 0);
-            if (err != ESP_OK) 
-            {
-                ESP_LOGE(TAG, "Failed to reopen HTTP connection: %s", esp_err_to_name(err));
-                goto cleanup;
-            }
-            
-            // 获取新的内容长度
-            int content_length = esp_http_client_fetch_headers(client);
-            if (content_length < 0) {
-                ESP_LOGW(TAG, "Failed to get content length after seeking, but continuing");
-            } else {
-                ESP_LOGI(TAG, "Content length after seeking: %d", content_length);
-            }
-
-            // 更新total_bytes_read以匹配新的偏移位置
-            total_bytes_read = packet_id * OTA_PACK_LENGTH;
-            ESP_LOGI(TAG, "Updated total_bytes_read to %lu bytes (packet_id=%d, OTA_PACK_LENGTH=%d)",
-                     total_bytes_read, packet_id, OTA_PACK_LENGTH);
-        }
-        
-        // 短暂延时，避免发送过快，也给其他任务运行的机会
+        id = next;
+        if (id % 50 == 0 || id == packets)
+            ESP_LOGI(TAG, "Streamed firmware transfer: next packet %u/%lu", id, packets);
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    
-    ESP_LOGI(TAG, "Download loop exited: packet_id=%d, pkg_count=%lu, total_bytes_read=%lu", 
-            packet_id, pkg_count, total_bytes_read);
-    
-    // 关闭HTTP连接并释放资源
-    if (client != NULL) {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        client = NULL;
-    }
-    
-    ESP_LOGI(TAG, "Firmware transfer completed: %lu bytes sent in %d packets", 
-             total_bytes_read, packet_id);
-    
-    // 发送OTA完成命令
-    if (!cias_ota_finish()) 
-    {
-        ESP_LOGE(TAG, "Failed to finish OTA update");
-        goto cleanup;
-    }
-    
-    ESP_LOGI(TAG, "OTA update completed successfully");
-    ret = true;
-    
-    // 在cleanup标签之前添加内存检查
-    ESP_LOGI(TAG, "Free heap before cleanup: %lu", esp_get_free_heap_size());
-    
-cleanup:
-    // 统一资源释放
-    if (client != NULL) {
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        client = NULL;
-    }
-    
-    if (data_buffer != NULL) {
-        if (using_spiram) {
-            heap_caps_free(data_buffer);
-        } else {
-            qmsd_free(data_buffer);
-        }
-        data_buffer = NULL;
-    }
-    
-    if (temp_buffer != NULL) 
-    {
-        qmsd_free(temp_buffer);
-        temp_buffer = NULL;
-    }
-    
-    ESP_LOGI(TAG, "Free heap after cleanup: %lu", esp_get_free_heap_size());
-    
-    return ret;
-} 
+    ok = cias_ota_finish();
+    if (ok) ESP_LOGI(TAG, "Streamed firmware OTA update successful");
+done:
+    stream_close(&stream);
+    qmsd_free(buffer);
+    return ok;
+}

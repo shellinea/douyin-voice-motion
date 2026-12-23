@@ -157,9 +157,6 @@ static audio_hardware_d1306_ota_cb_t d1306_ota_cb = NULL;
 
 static uint8_t factory_test_result = 0;
 
-// A single mailbox consumes the latest complete report exactly once.
-static int pending_doa = -1;
-
 bool d1306_ota_flag = false;
 
 static void audio_hardware_write_mp3_data(uint8_t* data, uint32_t len) {
@@ -326,6 +323,7 @@ void audio_hardware_task(void* arg) {
                 {
                     if (rb_pcm_stream && rb_get_size(rb_pcm_stream) > 0) {
                         rb_reset(rb_pcm_stream);
+                        doa_vad_start();
                         ESP_LOGW(TAG, "vad start !!!!!!!!!!!!!!!!!");
                         xEventGroupSetBits(hardware_event, HARDWARE_EVENT_VAD_START);
                     } else {
@@ -339,7 +337,7 @@ void audio_hardware_task(void* arg) {
             } else if (uart_frame.cmd == CMD_DOA_REPORT && uart_frame.len > 0) {
                 const int angle = doa_decode(uart_frame.buffer, uart_frame.len);
                 if (angle >= 0) {
-                    __atomic_store_n(&pending_doa, angle, __ATOMIC_RELEASE);
+                    doa_report_angle(angle);
                     ESP_LOGI(TAG, "recv doa report: %d", angle);
                 }
             } else if (uart_frame.cmd == CMD_PCM_DATA && uart_frame.len > 0) {
@@ -397,7 +395,7 @@ void audio_hardware_task(void* arg) {
                 if (version_mismatch) 
                 {
                     // 打开NVS命名空间
-                    esp_err_t err = storage_nvs_write_u8("ver_mismatch", 1);
+                    esp_err_t err = storage_nvs_write_u8("ver_mismatch", D1306_DOA_PENDING);
                     if (err == ESP_OK) 
                     {
                         ESP_LOGI(TAG, "Version mismatch flag saved to NVS");
@@ -544,11 +542,6 @@ int audio_hardware_get_command_word_detect() {
 
 uint32_t audio_hardware_get_command_word_id() {
     return command_word_id;
-}
-
-int audio_hardware_take_doa_angle(void)
-{
-    return __atomic_exchange_n(&pending_doa, -1, __ATOMIC_ACQ_REL);
 }
 
 int audio_hardware_get_d1306_ota_start() {

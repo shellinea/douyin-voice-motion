@@ -156,8 +156,6 @@ esp_err_t start_eye_sequence(uint8_t servo_num, const Step_t *steps, eye_origin_
 {
     if (origin == EYE_AMBIENT && (servo_num == 3 || servo_num == 4))
         return enqueue_sequence(servo_num, steps, 2, 1, true, 1, origin);
-    if (origin == EYE_DOA && servo_num == 3)
-        return enqueue_sequence(3, steps, 1, 0, false, 1, origin);
     return ESP_ERR_INVALID_ARG;
 }
 
@@ -227,6 +225,74 @@ esp_err_t reset_servo_sequence(uint8_t servo_num)
 }
 
 
+// Called by the audio task. Do not block PCM reception on the servo queue.
+static portMUX_TYPE focus_lock = portMUX_INITIALIZER_UNLOCKED;
+static doa_gate_t focus;
+
+static uint32_t focus_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+void doa_vad_start(void)
+{
+    portENTER_CRITICAL(&focus_lock);
+    doa_begin(&focus, focus_ms());
+    portEXIT_CRITICAL(&focus_lock);
+}
+
+void doa_report_angle(int angle)
+{
+    portENTER_CRITICAL(&focus_lock);
+    doa_report(&focus, angle, focus_ms());
+    portEXIT_CRITICAL(&focus_lock);
+}
+
+bool doa_defer_expression(void)
+{
+    portENTER_CRITICAL(&focus_lock);
+    bool busy = doa_waiting(&focus, focus_ms());
+    portEXIT_CRITICAL(&focus_lock);
+    return busy;
+}
+
+// ServoCtrl is the only writer of actuator state. Process DOA before the
+// normal queue, even while the chat task is waiting on a player or expression.
+static bool focus_poll(void)
+{
+    const MotorState state = qmsd_motor_get_state();
+    bool inhibited = qmsd_motor_get_lock_status() || state == MOTOR_STATE_TURN_OFF ||
+                     state == MOTOR_STATE_TURN_ON;
+    ServoSequence_t *x = &servo_status[2].sequence;
+    bool holding = x->step_count && doa_blocks(3, x->eye_origin, x->is_transitioning,
+        xTaskGetTickCount(), x->step_start_tick, pdMS_TO_TICKS(DOA_MOVE_MS + DOA_HOLD_MS));
+    portENTER_CRITICAL(&focus_lock);
+    uint32_t now = focus_ms();
+    bool dropped = focus.pending && (inhibited || holding);
+    bool timed_out = focus.awaiting && !focus.pending && now - focus.start >= DOA_WAIT_MS;
+    int angle = doa_poll(&focus, now, inhibited || holding);
+    bool waiting = doa_waiting(&focus, now);
+    portEXIT_CRITICAL(&focus_lock);
+    if (dropped) ESP_LOGI("doa", "skip: %s", inhibited ? "power/lock" : "hold");
+    if (timed_out) ESP_LOGI("doa", "VAD wait expired without angle");
+    if (angle < 0) return waiting && !inhibited;
+    uint16_t pulse = doa_pulse_us(angle);
+    Servo_status_t *y = &servo_status[3];
+    if (y->fade_active) {
+        ledc_fade_stop(ledc_channel[3].speed_mode, 3);
+        y->fade_active = false;
+    }
+    memset(&y->sequence, 0, sizeof(y->sequence));
+    y->is_busy = false;
+    *x = (ServoSequence_t){
+        .servo_num = 3, .eye_origin = EYE_DOA, .step_count = 1,
+        .direction = 1, .loop_times = 1,
+        .steps = {{pulse, DOA_MOVE_MS, DOA_HOLD_MS, "wise"}}
+    };
+    ESP_LOGI("doa", "angle=%d pulse=%u", angle, (unsigned)pulse);
+    return true;
+}
+
 static void servo_sequence_task(void* arg) 
 {
     static Servo_ctl_t rev_msg = {0};
@@ -248,6 +314,7 @@ static void servo_sequence_task(void* arg)
                 }
             }
         }
+        const bool reserving_eyes = focus_poll();
         // 处理队列消息
         if (xQueueReceive(servo_ctl_queue, &rev_msg, 0) == pdTRUE) 
         {
@@ -266,27 +333,12 @@ static void servo_sequence_task(void* arg)
             case SERVO_TYPE_CTL:
                 if (servo_num == 3 || servo_num == 4) {
                     const ServoSequence_t *x = &servo_status[2].sequence;
-                    if (x->step_count && doa_blocks(seq->eye_origin, x->eye_origin,
+                    if (x->step_count && doa_blocks(servo_num, x->eye_origin,
                             x->is_transitioning, xTaskGetTickCount(), x->step_start_tick,
                             pdMS_TO_TICKS(x->steps[0].transition_time + x->steps[0].hold_time))) {
-                        if (seq->eye_origin == EYE_DOA) ESP_LOGI(TAG, "DOA hold: skip new angle");
                         break; // Discard only this message, never skip mouth processing.
                     }
-                    if (seq->eye_origin == EYE_DOA) {
-                        if (qmsd_motor_get_lock_status() ||
-                            qmsd_motor_get_state() == MOTOR_STATE_EXPRESSION) break;
-                        // A vertical ambient sequence already in progress must not
-                        // run its next step during focus. Keep PWM at its current duty.
-                        Servo_status_t *y = &servo_status[3];
-                        if (y->sequence.eye_origin == EYE_AMBIENT) {
-                            if (y->fade_active) {
-                                ledc_fade_stop(ledc_channel[3].speed_mode, 3);
-                                y->fade_active = false;
-                            }
-                            memset(&y->sequence, 0, sizeof(y->sequence));
-                            y->is_busy = false;
-                        }
-                    }
+                    if (reserving_eyes) break;
                 }
                 memcpy(&status->sequence, &rev_msg.sequence, sizeof(ServoSequence_t));
                 break;
@@ -359,6 +411,11 @@ static void servo_sequence_task(void* arg)
                 continue;
             }
             
+            // Allow an in-flight fade to settle, but do not start the next
+            // eye step while the speech front end is acquiring an angle.
+            if (reserving_eyes && (servo_num == 3 || servo_num == 4) &&
+                seq->eye_origin != EYE_DOA && !seq->is_transitioning) continue;
+
             // Phase 2: 步骤状态管理
             Step_t* step = &(seq->steps[seq->current_step]);
             
@@ -373,7 +430,7 @@ static void servo_sequence_task(void* arg)
                     seq->step_start_tick = xTaskGetTickCount();
                     status->is_busy = true;
                     if (seq->eye_origin == EYE_DOA) {
-                        ESP_LOGI(TAG, "DOA focus pulse=%u move_ms=%u hold_ms=%u",
+                        ESP_LOGI("doa", "DOA focus pulse=%u move_ms=%u hold_ms=%u",
                                  (unsigned)step->target_pulse, (unsigned)step->transition_time,
                                  (unsigned)step->hold_time);
                     }
@@ -494,6 +551,7 @@ void qmsd_motor_init(void)
     
     ESP_LOGI(TAG, "qmsd_motor_init");
     esp_log_level_set(TAG, ESP_LOG_ERROR);
+    esp_log_level_set("doa", ESP_LOG_INFO);
 
     servo_ctl_queue = xQueueCreate(32, sizeof(Servo_ctl_t));
     if(!servo_ctl_queue)

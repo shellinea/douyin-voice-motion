@@ -83,6 +83,3 @@ void audio_hardware_s3_ota_status(uint8_t flag);
 void audio_hardware_factory_test_start();
 
 bool audio_hardware_get_factory_test_result();
-
-// 0..180 degrees, or -1 when no new angle is available.
-int audio_hardware_take_doa_angle(void);

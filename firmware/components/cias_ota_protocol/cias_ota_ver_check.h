@@ -82,35 +82,47 @@ typedef struct
 #define FIRMWARE_URL ""
 
 #define USER_CODE1_OFFSET 40960
-#define USER_CODE1_CRC 32250
-#define USER_CODE2_OFFSET 262144
-#define USER_CODE2_CRC 32250
-#define ASR_CMD_MODEL_OFFSET 483328
+#define USER_CODE1_CRC 35350
+#define USER_CODE2_OFFSET 266240
+#define USER_CODE2_CRC 35350
+#define ASR_CMD_MODEL_OFFSET 491520
 #define ASR_CMD_MODEL_CRC 56406
-#define DNN_MODEL_OFFSET 491520
+#define DNN_MODEL_OFFSET 499712
 #define DNN_MODEL_CRC 254
-#define VOICE_OFFSET 1712128   
+#define VOICE_OFFSET 1720320
 #define VOICE_CRC 37862
-#define USER_FILE_OFFSET 2019328
-#define USER_FILE_CRC 12600   
+#define USER_FILE_OFFSET 2027520
+#define USER_FILE_CRC 12600
 #define NV_DATA_OFFSET 4177920
 #define NV_DATA_SIZE 16384
-#define PARTITION_TABLE_CHECKSUM 7569
+#define PARTITION_TABLE_CHECKSUM 7195
 
 #define FIRMWARE_URL ""
 
-// Second, explicitly identified companion profile. Do not change the default
-// download URL or force an automatic conversion on legacy V3 hardware.
 static inline bool d1306_is_doa_v202(const partition_table_t *p)
 {
     return p && p->soft_ware_version == 0x00020002u &&
-           p->user_code1_offset == 40960 && p->user_code1_crc == 35350 &&
-           p->user_code2_offset == 266240 && p->user_code2_crc == 35350 &&
-           p->asr_cmd_model_offset == 491520 && p->asr_cmd_model_crc == 56406 &&
-           p->dnn_model_offset == 499712 && p->dnn_model_crc == 254 &&
-           p->voice_offset == 1720320 && p->voice_crc == 37862 &&
-           p->user_file_offset == 2027520 && p->user_file_crc == 12600 &&
-           p->patitiontablechecksum == 7195;
+           p->user_code1_offset == USER_CODE1_OFFSET && p->user_code1_crc == USER_CODE1_CRC &&
+           p->user_code2_offset == USER_CODE2_OFFSET && p->user_code2_crc == USER_CODE2_CRC &&
+           p->asr_cmd_model_offset == ASR_CMD_MODEL_OFFSET && p->asr_cmd_model_crc == ASR_CMD_MODEL_CRC &&
+           p->dnn_model_offset == DNN_MODEL_OFFSET && p->dnn_model_crc == DNN_MODEL_CRC &&
+           p->voice_offset == VOICE_OFFSET && p->voice_crc == VOICE_CRC &&
+           p->user_file_offset == USER_FILE_OFFSET && p->user_file_crc == USER_FILE_CRC &&
+           p->patitiontablechecksum == PARTITION_TABLE_CHECKSUM;
+}
+
+// Old pending value 1 must trigger a fresh query before changing OTA targets.
+#define D1306_DOA_PENDING 2
+static inline bool d1306_can_migrate(const partition_table_t *p)
+{
+    return p && p->soft_ware_version == 0x00020000u &&
+           p->user_code1_offset == 40960 && p->user_code1_crc == 32250 &&
+           p->user_code2_offset == 262144 && p->user_code2_crc == 32250 &&
+           p->asr_cmd_model_offset == 483328 && p->asr_cmd_model_crc == ASR_CMD_MODEL_CRC &&
+           p->dnn_model_offset == 491520 && p->dnn_model_crc == DNN_MODEL_CRC &&
+           p->voice_offset == 1712128 && p->voice_crc == VOICE_CRC &&
+           p->user_file_offset == 2019328 && p->user_file_crc == USER_FILE_CRC &&
+           p->patitiontablechecksum == 7569;
 }
 
 bool d1306_ota_check(partition_table_t *partition_table);

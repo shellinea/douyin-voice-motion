@@ -117,9 +117,9 @@ esp_err_t user_set_fade_with_time(ledc_mode_t speed_mode, ledc_channel_t channel
 esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t step_count,
     uint8_t start_step, bool reverse, uint8_t loops);
 
-// Ambient eye sequences have two steps; DOA has one horizontal step.
+// Ambient eye sequences have two steps. ServoCtrl handles DOA directly.
 esp_err_t start_eye_sequence(uint8_t servo_num, const Step_t *steps, eye_origin_t origin);
-void servo_wise_action(uint16_t target_pulse);
+
 
 /* 停止舵机动作序列 */
 esp_err_t stop_servo_sequence(uint8_t servo_num);

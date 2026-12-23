@@ -344,6 +344,8 @@ static void motor_task(void* arg) {
                 break;
 
             case MOTOR_STATE_EXPRESSION:  /* 表情变化 */
+                // Defer only a new expression. Audio and power commands continue.
+                if (!motor_ctrl.expression.is_start && doa_defer_expression()) break;
                 if(motor_ctrl.expression.is_start == false)
                 {
                     bool is_found = false;

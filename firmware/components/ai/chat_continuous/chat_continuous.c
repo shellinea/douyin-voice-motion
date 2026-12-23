@@ -670,13 +670,6 @@ static void chat_conversation_task(void* arg) {
 
         EventBits_t event = xEventGroupWaitBits(chat_event_group, 0xffff, pdTRUE, pdFALSE, 0);
 
-        const int doa_angle = audio_hardware_take_doa_angle();
-        if (doa_angle >= 0) {
-            const uint16_t pulse = doa_pulse_us(doa_angle);
-            ESP_LOGI(TAG, "doa angle: %d, eye_us=%u", doa_angle, (unsigned)pulse);
-            if (pulse) servo_wise_action(pulse);
-        }
-
         // 处理d1306 ota start
         if (audio_hardware_get_d1306_ota_start()) {
             aiha_allinone_req_stop_all_async();

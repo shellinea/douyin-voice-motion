@@ -1401,12 +1401,6 @@ void servo_Cute_action(void)
     }
 }
 
-void servo_wise_action(uint16_t target_pulse)
-{
-    const Step_t gaze = {target_pulse, DOA_MOVE_MS, DOA_HOLD_MS, "wise"};
-    start_eye_sequence(3, &gaze, EYE_DOA);
-}
-
 // 眼球顺时针转动，后逆时针转动（包含回中动作）
 void clockwise_rotation(uint16_t transition_time) 
 {
