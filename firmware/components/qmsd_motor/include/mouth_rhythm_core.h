@@ -6,13 +6,14 @@
 /* 16 kHz S16LE. A window is 10 ms. Ratios refer to power, not RMS.
  * Quiet pauses and relative dips serve different purposes. */
 enum { MR_WINDOW_SAMPLES = 160, MR_ATTACK = 3, MR_PAUSE = 8,
-       MR_DIP = 2, MR_RISE = 2, MR_LONG_OPEN = 32, MR_EVENT_CAPACITY = 64 };
+       MR_DIP = 2, MR_RISE = 2, MR_LONG_OPEN = 32, MR_EVENT_CAPACITY = 64,
+       MR_MIN_OPEN_MS = 110, MR_MIN_RELAX_MS = 100 };
 #define MR_OPEN_RMS 823u
 #define MR_CLOSE_RMS 413u
 
 typedef struct {
     uint64_t energy, peak, floor_energy;
-    uint64_t window_energy;  /* read-only tap for the brow; not a gate input */
+    uint32_t window_power;
     uint16_t samples;
     uint8_t low_byte, quiet, consecutive, age;
     bool half_sample;
@@ -36,7 +37,7 @@ static inline bool mr_window(mr_gate_t *g, uint64_t e, mr_pose_t *next)
         if (100 * e <= ratio * g->peak) {
             if (g->consecutive < MR_DIP) ++g->consecutive;
         } else g->consecutive = 0;
-        if (g->consecutive < MR_DIP || g->age * 10 < mr_move_ms(MR_OPEN)) return false;
+        if (g->consecutive < MR_DIP || g->age * 10 < MR_MIN_OPEN_MS) return false;
         *next = MR_RELAX;
     } else {
         if (e < g->floor_energy) g->floor_energy = e;
@@ -46,7 +47,7 @@ static inline bool mr_window(mr_gate_t *g, uint64_t e, mr_pose_t *next)
             if (g->consecutive < required) ++g->consecutive;
         } else g->consecutive = 0;
         if (g->consecutive < required ||
-            (g->pose == MR_RELAX && g->age * 10 < mr_move_ms(MR_RELAX))) return false;
+            (g->pose == MR_RELAX && g->age * 10 < MR_MIN_RELAX_MS)) return false;
         *next = MR_OPEN;
     }
     g->age = g->consecutive = 0;
@@ -68,7 +69,7 @@ static inline bool mr_gate_push(mr_gate_t *g, uint8_t byte, mr_pose_t *next)
     g->energy += (uint32_t)(s * s);
     if (++g->samples != MR_WINDOW_SAMPLES) return false;
     const uint64_t e = g->energy;
-    g->window_energy = e;
+    g->window_power = (uint32_t)(e / MR_WINDOW_SAMPLES);
     g->energy = 0;
     g->samples = 0;
     return mr_window(g, e, next);

@@ -32,7 +32,12 @@ int main(int argc,char **argv) {
         bool urgent;
         mr_pose_t pose;
         if(!mouth_rhythm_target(t*1000LL,&revision,&pose,&urgent)
-           || revision==applied || (!urgent && t<busy)) continue;
+           || revision==applied) continue;
+#ifdef MOUTH_V2
+        if(!mr_can_move(pose,urgent,t,busy)) continue;
+#else
+        if(!urgent && t<busy) continue;
+#endif
         applied=revision;
         if(pose==prev) continue;
         if(prev==MR_OPEN) {

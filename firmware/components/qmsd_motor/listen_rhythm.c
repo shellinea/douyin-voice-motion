@@ -177,6 +177,22 @@ void listen_feed(uint32_t id, const uint8_t *pcm, size_t bytes)
     portEXIT_CRITICAL(&mux);
 }
 
+/* 倾听时 5 号舵机的时间档位（毫秒），依次为快/中/慢或短/中/长。 */
+static const uint16_t normal_ms[] = {100, 200, 350};
+static const uint16_t high_ms[] = {100, 180, 300};
+static const uint16_t hold_ms[] = {500, 1000, 2000};
+
+/* 停顿时整组只选一次速度，闭眼和睁眼同档，避免混成中速。
+ * 每眨两步，含约 2 × 10 ms 调度时间，快眨约 440 ms，很慢眨约 1500 ms。 */
+static const struct {
+    uint16_t close, closed_hold, open;
+    uint8_t open_hold;
+} blink_ms[] = {
+    /* 闭眼、闭眼保持、睁眼、睁眼保持（毫秒） */
+    {120,  60, 140, 100},  /* 快眨 */
+    {500, 200, 600, 180},  /* 很慢眨 */
+};
+
 listen_move_t listen_take(bool completed_hold, uint32_t bits)
 {
     uint32_t time = clock_ms();
@@ -196,21 +212,22 @@ listen_move_t listen_take(bool completed_hold, uint32_t bits)
 #ifdef ESP_PLATFORM
     bits = esp_random();
 #endif
-    /* Sample once, never per frame. The same variant lasts the whole move. */
-    unsigned index = (bits >> 1) % 3;
+    /* 最低位选单眨/双眨。其余先取三档幅度，再独立选快慢或普通表情时长。 */
+    unsigned digits = bits >> 1;
+    unsigned index = digits % 3;
     if (kind == LN_PAUSE) {
-        /* With 10 ms dispatch overhead per step, pairs take about 920 ms
-         * and triples about 900 ms. Each blink ends fully reopened. */
-        bool triple = (bits & 1u) != 0;
+        unsigned speed = (digits / 3) % 2;
         return (listen_move_t){
-            .kind=kind, .pulse=600+25*index, .blinks=triple ? 3 : 2,
-            .out=triple ? 100 : 120, .hold=triple ? 40 : 70,
-            .back=triple ? 110 : 140, .open_hold=triple ? 30 : 110
+            .kind=kind, .pulse=600+25*index, .blinks=1+(bits & 1u),
+            .out=blink_ms[speed].close, .hold=blink_ms[speed].closed_hold,
+            .back=blink_ms[speed].open, .open_hold=blink_ms[speed].open_hold
         };
     }
+    unsigned out = digits / 3 % 3;
+    unsigned hold = digits / 9 % 3;
     bool high = kind == LN_HIGH;
     return (listen_move_t){
         .kind=kind, .pulse=(high ? 1900 : 900)+50*index,
-        .out=high ? 140 : 160, .hold=(bits & 1u) ? 2000 : 1000, .back=180
+        .out=high ? high_ms[out] : normal_ms[out], .hold=hold_ms[hold], .back=180
     };
 }

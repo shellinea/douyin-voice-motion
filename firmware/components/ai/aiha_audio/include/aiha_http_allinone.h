@@ -63,7 +63,7 @@ typedef enum {
     MP3_REQ_FINISH,         // 所有包完成
 } mp3_req_status_t;
 
-typedef void (*aiha_request_mp3_cb_t)(const char* url, uint8_t* data, uint32_t data_len, mp3_req_status_t new_request);
+typedef void (*aiha_request_mp3_cb_t)(const char* url, uint8_t* data, uint32_t data_len, mp3_req_status_t new_request, const char *tag);
 
 typedef bool (*aiha_request_asr_finish_cb_t)(char* asr_result, char* answer);
 
@@ -91,6 +91,7 @@ typedef struct {
     uint32_t audio_frame_finish_offset;
     uint32_t audio_frame_finish_len;
 
+    bool reply_has_audio;  // Actual payload or URL, not a TTS completion marker.
     uint8_t expression_mask;
     char expression[256];
 

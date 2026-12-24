@@ -1,0 +1,94 @@
+--- a/app_doa/doa_app_handle.c
++++ b/app_doa/doa_app_handle.c
+@@ -12,42 +12,78 @@
+ int g_current_doa_angle = 0;
+ volatile int g_doa_out_result_flag = 0;   //doa输出角度信息标志
+ // One request per utterance. Use decoded frame indices, as the ASR path does.
++enum { DOA_IDLE, DOA_WAIT_STOP, DOA_SETTLE, DOA_COLLECT, DOA_RESULT };
+ static volatile int speech_doa_state;
+ static uint16_t speech_start_frame;
+-static TickType_t speech_request_tick;
++static TickType_t speech_request_tick, vad_tick, quiet_tick;
++static bool barge_in;
+ 
+ void doa_speech_cancel(void)
+ {
+-    speech_doa_state = 0;
++    speech_doa_state = DOA_IDLE;
++}
++
++static void collect_from_now(TickType_t now)
++{
++    speech_start_frame = (uint16_t)get_decoded_frames();
++    speech_request_tick = now;
++    speech_doa_state = DOA_COLLECT;
+ }
+ 
+ void doa_speech_begin(void)
+ {
+-    speech_doa_state = 0;
+-    if (!gCiasAiotRunParam.is_wake_up_flag ||
+-        ciss_get(CI_SS_PLAY_STATE) == CI_SS_PLAY_STATE_PLAYING) {
+-        return;
++    doa_speech_cancel();
++    if (!gCiasAiotRunParam.is_wake_up_flag) return;
++    vad_tick = xTaskGetTickCount();
++    barge_in = ciss_get(CI_SS_PLAY_STATE) == CI_SS_PLAY_STATE_PLAYING;
++    if (barge_in) {
++        // The VAD handler sets is_vad_on_flag after sending the start frame.
++        // Do not block that notification or the host's force-stop command.
++        speech_doa_state = DOA_WAIT_STOP;
++    } else {
++        collect_from_now(vad_tick);
+     }
+-    speech_start_frame = (uint16_t)get_decoded_frames();
+-    speech_request_tick = xTaskGetTickCount();
+-    speech_doa_state = 1;
+ }
+ 
+ static void doa_speech_poll(void)
+ {
+-    if (!speech_doa_state) return;
++    if (speech_doa_state == DOA_IDLE) return;
++    TickType_t now = xTaskGetTickCount();
++    bool playing = ciss_get(CI_SS_PLAY_STATE) == CI_SS_PLAY_STATE_PLAYING;
+     if (!gCiasAiotRunParam.is_wake_up_flag ||
+-        ciss_get(CI_SS_PLAY_STATE) == CI_SS_PLAY_STATE_PLAYING) {
++        (barge_in && now - vad_tick >= pdMS_TO_TICKS(1900))) {
+         doa_speech_cancel();
+         return;
+     }
+-    if (speech_doa_state == 1) {
++    if (speech_doa_state == DOA_WAIT_STOP || speech_doa_state == DOA_SETTLE) {
++        // One bounded attempt. Ignore speaker frames and the playback tail.
++        if (now - vad_tick >= pdMS_TO_TICKS(800)) {
++            doa_speech_cancel();
++        } else if (playing) {
++            speech_doa_state = DOA_WAIT_STOP;
++        } else if (speech_doa_state == DOA_WAIT_STOP) {
++            quiet_tick = now;
++            speech_doa_state = DOA_SETTLE;
++        } else if (now - quiet_tick >= pdMS_TO_TICKS(80)) {
++            if (gCiasAiotRunParam.is_vad_on_flag) collect_from_now(now);
++            else doa_speech_cancel();
++        }
++        return;
++    }
++    // Do not mix a new playback into a clean capture. Once submitted, a
++    // result may finish after VAD end, but never after a new playback.
++    if (playing || (barge_in && speech_doa_state == DOA_COLLECT &&
++                    !gCiasAiotRunParam.is_vad_on_flag)) {
++        doa_speech_cancel();
++        return;
++    }
++    if (speech_doa_state == DOA_COLLECT) {
+         uint16_t frames = (uint16_t)((uint16_t)get_decoded_frames() - speech_start_frame);
+         if (frames >= 20 && frames < 100 && !ciss_get(CI_SS_ALG_DOA_IS_BUSYING)) {
+             g_doa_out_result_flag = 0;
+             ciss_set(CI_SS_WAKE_UP_START_INDEX_FOR_DOA, (short)speech_start_frame);
+             ciss_set(CI_SS_WAKE_UP_VALID_FRAME_LEN_FOR_DOA, frames);
+-            speech_doa_state = 2;
++            speech_doa_state = DOA_RESULT;
+             speech_request_tick = xTaskGetTickCount();
+             ciss_set(CI_SS_ALG_DOA_IS_BUSYING, 1);
+         } else if (frames >= 100 ||

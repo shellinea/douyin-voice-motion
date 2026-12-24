@@ -692,6 +692,9 @@ void app_init(void) {
     littlefs_init();
     audio_player_init();
     audio_hardware_init();
+#ifdef D1306_TABLE_ONLY
+    ESP_LOGW(TAG, "D1306 table probe: automatic OTA disabled");
+#endif
     chat_conversation_init();
     
     /* 授权验证 */
@@ -731,7 +734,11 @@ void app_init(void) {
         switch (boot_state) {
             case BOOT_STATE_CHECK_S3_VER:
                 // S3版本检查已在wifi_connected_func()中的http_s3_ota_check()完成
+#ifdef D1306_TABLE_ONLY
+                check_s3_ver_flag = true;
+#else
                 http_s3_ota_check();
+#endif
                 
                 if (check_s3_ver_flag) {
                     ESP_LOGI(TAG, "S3 version check completed, moving to D1306 version check");
@@ -740,6 +747,20 @@ void app_init(void) {
                 break;
                 
             case BOOT_STATE_CHECK_D1306_VER:
+#ifdef D1306_TABLE_ONLY
+                {
+                    extern void audio_hardware_write_get_sys_version(void);
+                    static unsigned queries;
+                    if (ci1306_is_running && queries < 3) {
+                        ++queries;
+                        audio_hardware_write_get_sys_version();
+                        vTaskDelay(pdMS_TO_TICKS(350));
+                    } else if (queries >= 3) {
+                        boot_state = BOOT_STATE_PLAY_WELCOME;
+                    }
+                    break;
+                }
+#endif
                 if(check_network_status(true))  // 网络检测
                 {
                     // 检查D1306版本（只检查一次）

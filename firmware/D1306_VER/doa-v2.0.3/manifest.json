@@ -1,0 +1,55 @@
+{
+  "file": "D1306_doa_V2.0.3.bin",
+  "size": 2028563,
+  "sha256": "688b79fc128bcb17418616dc3ccb2e8c67782d07440b406009948eb669065521",
+  "baseline_sha256": "56da4e4a9464f53e8965847da97e7ade7328ff586bc297abab8d5229383a3366",
+  "software_version": 131075,
+  "partition_table_checksum": 7436,
+  "partitions": [
+    {
+      "name": "code1",
+      "offset": 40960,
+      "size": 221376,
+      "version": 103,
+      "crc16": 19531
+    },
+    {
+      "name": "code2",
+      "offset": 266240,
+      "size": 221376,
+      "version": 103,
+      "crc16": 19531
+    },
+    {
+      "name": "asr",
+      "offset": 491520,
+      "size": 6103,
+      "version": 100,
+      "crc16": 56406
+    },
+    {
+      "name": "dnn",
+      "offset": 499712,
+      "size": 1218472,
+      "version": 100,
+      "crc16": 254
+    },
+    {
+      "name": "voice",
+      "offset": 1720320,
+      "size": 304914,
+      "version": 100,
+      "crc16": 37862
+    },
+    {
+      "name": "user_file",
+      "offset": 2027520,
+      "size": 1043,
+      "version": 100,
+      "crc16": 12600
+    }
+  ],
+  "hardware_tested": false,
+  "server_published": false,
+  "release_status": "lab only; not for ESP32-S3"
+}

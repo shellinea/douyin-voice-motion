@@ -1,9 +1,12 @@
+#include "face_motion.h"
+#include "reply_tag.h"
+#include "esp_random.h"
+#include "eye_gaze.h"
+#include "speech_face.h"
+#include "listen_rhythm.h"
 #include "qmsd_motor.h"
 #include "mouth_rhythm.h"
-#include "listen_rhythm.h"
-#include "brow_rhythm.h"
 #include "esp_timer.h"
-#include "esp_random.h"
 #include <stdio.h>
 #include <string.h>
 #include "sdkconfig.h"
@@ -155,9 +158,19 @@ esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t s
     return enqueue_sequence(servo_num, steps, step_count, start_step, reverse, loops, EYE_EXPLICIT);
 }
 
+esp_err_t start_brow_ambient(const Step_t steps[2])
+{
+    return enqueue_sequence(5, steps, 2, 1, true, 1, BROW_AMBIENT);
+}
+
+esp_err_t start_corner_ambient(const Step_t steps[2])
+{
+    return enqueue_sequence(2, steps, 2, 0, true, 1, CORNER_AMBIENT);
+}
+
 esp_err_t start_eye_sequence(uint8_t servo_num, const Step_t *steps, eye_origin_t origin)
 {
-    if (origin == EYE_AMBIENT && (servo_num == 3 || servo_num == 4 || servo_num == 5))
+    if (origin == EYE_AMBIENT && (servo_num == 3 || servo_num == 4))
         return enqueue_sequence(servo_num, steps, 2, 1, true, 1, origin);
     return ESP_ERR_INVALID_ARG;
 }
@@ -231,147 +244,347 @@ esp_err_t reset_servo_sequence(uint8_t servo_num)
 // Called by the audio task. Do not block PCM reception on the servo queue.
 static portMUX_TYPE focus_lock = portMUX_INITIALIZER_UNLOCKED;
 static doa_gate_t focus;
+static gaze_t gaze;
 
 static uint32_t focus_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-void doa_vad_start(void)
+static void gaze_change(gaze_phase_t phase)
 {
     portENTER_CRITICAL(&focus_lock);
-    doa_begin(&focus, focus_ms());
+    gaze_phase(&gaze, phase, focus_ms());
     portEXIT_CRITICAL(&focus_lock);
 }
 
-void doa_report_angle(int angle)
+void gaze_listen(void) { gaze_change(GAZE_LISTEN); }
+void gaze_request(void) { gaze_change(GAZE_WAIT); }
+void gaze_end(void) { gaze_change(GAZE_IDLE); }
+
+void gaze_reply_ready(void)
 {
     portENTER_CRITICAL(&focus_lock);
-    doa_report(&focus, angle, focus_ms());
+    if (gaze.phase == GAZE_WAIT) gaze.armed = true;
     portEXIT_CRITICAL(&focus_lock);
+}
+
+void gaze_audio_start(void)
+{
+    portENTER_CRITICAL(&focus_lock);
+    if (gaze.armed) gaze_phase(&gaze, GAZE_SPEAK, focus_ms());
+    portEXIT_CRITICAL(&focus_lock);
+}
+
+void doa_vad_start(void)
+{
+    // Release the old action before ServoCtrl polls this utterance's angle.
+    qmsd_motor_interrupt_action();
+    portENTER_CRITICAL(&focus_lock);
+    doa_begin(&focus, focus_ms());
+    unsigned round_id = focus.round;
+    if (gaze.phase != GAZE_IDLE) gaze_phase(&gaze, GAZE_LISTEN, focus_ms());
+    portEXIT_CRITICAL(&focus_lock);
+    ESP_LOGW("doa", "VAD #%u start", round_id);
+}
+
+void doa_report_angle(int angle, bool playing)
+{
+    portENTER_CRITICAL(&focus_lock);
+    uint32_t now = focus_ms();
+    // A new VAD can precede the force-stop notification during barge-in.
+    bool accept = (!playing && gaze.phase != GAZE_SPEAK) ||
+                  (focus.awaiting && now - focus.start < DOA_WAIT_MS);
+    unsigned round_id = focus.round, elapsed = now - focus.start;
+    if (accept) doa_report(&focus, angle, now);
+    portEXIT_CRITICAL(&focus_lock);
+    ESP_LOGW("doa", "VAD #%u +%u ms angle=%d %s", round_id, elapsed, angle,
+             accept ? "queued" : "ignored during playback");
 }
 
 bool doa_defer_expression(void)
 {
+    bool command = qmsd_motor_action_protected();
     portENTER_CRITICAL(&focus_lock);
-    bool busy = doa_waiting(&focus, focus_ms());
+    uint32_t now = focus_ms();
+    bool busy = doa_waiting(&focus, now) || (command && gaze_protected(&gaze, now));
     portEXIT_CRITICAL(&focus_lock);
     return busy;
 }
 
 // ServoCtrl is the only writer of actuator state. Process DOA before the
 // normal queue, even while the chat task is waiting on a player or expression.
-static bool focus_poll(void)
+static bool focus_poll(face_input_t *frame, speech_face_t *speech, mr_pose_t pose,
+                       const tag_plan_t *plan, bool standalone, bool *show)
 {
     const MotorState state = qmsd_motor_get_state();
+    const bool command = qmsd_motor_action_protected();
     bool inhibited = qmsd_motor_get_lock_status() || state == MOTOR_STATE_TURN_OFF ||
                      state == MOTOR_STATE_TURN_ON;
-    ServoSequence_t *x = &servo_status[2].sequence;
-    bool holding = x->step_count && doa_blocks(3, x->eye_origin, x->is_transitioning,
-        xTaskGetTickCount(), x->step_start_tick, pdMS_TO_TICKS(DOA_MOVE_MS + DOA_HOLD_MS));
     portENTER_CRITICAL(&focus_lock);
     uint32_t now = focus_ms();
-    bool dropped = focus.pending && (inhibited || holding);
-    bool timed_out = focus.awaiting && !focus.pending && now - focus.start >= DOA_WAIT_MS;
-    int angle = doa_poll(&focus, now, inhibited || holding);
+    bool holding = gaze_protected(&gaze, now);
+    // A fresh utterance may redirect the eyes during the old hold.
+    bool blocked = inhibited || command || (holding && !doa_fresh_vad(&focus, now));
+    bool rejected = blocked && (focus.pending || focus.awaiting);
+    unsigned round_id = focus.round;
+    uint16_t previous_anchor = gaze.anchor;
+    bool timed_out = focus.awaiting && !focus.pending && now - focus.start >= DOA_REPORT_MS;
+    int angle = doa_poll(&focus, now, blocked);
     bool waiting = doa_waiting(&focus, now);
-    portEXIT_CRITICAL(&focus_lock);
-    if (dropped) ESP_LOGI("doa", "skip: %s", inhibited ? "power/lock" : "hold");
-    if (timed_out) ESP_LOGI("doa", "VAD wait expired without angle");
-    if (angle < 0) return waiting && !inhibited;
-    uint16_t pulse = doa_pulse_us(angle);
-    Servo_status_t *y = &servo_status[3];
-    if (y->fade_active) {
-        ledc_fade_stop(ledc_channel[3].speed_mode, 3);
-        y->fade_active = false;
-    }
-    memset(&y->sequence, 0, sizeof(y->sequence));
-    y->is_busy = false;
-    *x = (ServoSequence_t){
-        .servo_num = 3, .eye_origin = EYE_DOA, .step_count = 1,
-        .direction = 1, .loop_times = 1,
-        .steps = {{pulse, DOA_MOVE_MS, DOA_HOLD_MS, "wise"}}
+    if (inhibited) gaze = (gaze_t){0};
+    if (angle >= 0) gaze_located(&gaze, angle, now);
+    gaze_expire(&gaze, now);
+    bool active = gaze.phase != GAZE_IDLE;
+    frame->now = now;
+    frame->smile = (smile_input_t){
+        .phase = gaze.phase, .elapsed = now - gaze.since,
+        .allowed = !inhibited && (state == MOTOR_STATE_IDLE ||
+                   state == MOTOR_STATE_PLAYER_ING || state == MOTOR_STATE_SILENT_ING)
     };
-    ESP_LOGI("doa", "angle=%d pulse=%u", angle, (unsigned)pulse);
+    frame->expression = !inhibited && state == MOTOR_STATE_EXPRESSION;
+    frame->cue = FACE_NONE;
+    bool manual = gaze.phase == GAZE_SPEAK;
+    bool player = state == MOTOR_STATE_PLAYER_ING && gaze.phase == GAZE_IDLE;
+    bool reserved = waiting || holding || angle >= 0;
+    frame->protected_eyes = reserved;
+    gaze_move_t move = {0};
+    // 同步情绪表情期间保留有效定位目标，3、4 号只执行表情轨迹。
+    static uint16_t pose_x, pose_y, eye_reset;
+    static bool sync_eyes;
+    *show = standalone ? frame->expression : frame->smile.allowed && tag_visible(*plan, now);
+    const bool sync = *show && !standalone && plan->timing == TAG_WITH;
+    const bool resume = sync_eyes && !*show && frame->smile.allowed;
+    sync_eyes = sync;
+    if ((reserved && !sync) || inhibited) pose_x = pose_y = 0;
+    if (*show && (sync || !reserved)) {
+        eye_reset = plan->reset;
+        tag_step_t horizontal = tag_sample(plan, 2, now);
+        tag_step_t vertical = tag_sample(plan, 3, now);
+        uint16_t x = horizontal.pulse, y = vertical.pulse;
+        if (pose_x != x || pose_y != y) {
+            pose_x = x;
+            pose_y = y;
+            move = (gaze_move_t){x, y, horizontal.move > vertical.move ? horizontal.move : vertical.move};
+            gaze_settled(&gaze, now);
+            gaze.thought = true;
+            *speech = (speech_face_t){0};
+        }
+    } else if (resume) {
+        // 即使原定位保护尚未结束，也要从表情恢复到声源。插话时先等新角度。
+        pose_x = pose_y = 0;
+        if (focus.awaiting && angle < 0) gaze.aim = true;
+        else move = (gaze_move_t){gaze.anchor ? gaze.anchor : 1500, 1500, DOA_MOVE_MS};
+    } else if (pose_x && !reserved) {
+        pose_x = pose_y = 0;
+        if (!frame->expression || command)
+            move = (gaze_move_t){gaze.anchor ? gaze.anchor : 1500, 1500, eye_reset};
+    } else if (frame->smile.allowed && (manual || player)) {
+        // A broadcast has no person to look back at. Keep its anchor centred.
+        uint16_t anchor = manual && gaze.anchor ? gaze.anchor : 1500;
+        move = speech_face_tick(speech, frame, pose, anchor, manual, reserved, &gaze.views);
+        if (speech->active) {
+            gaze.aim = gaze.aside = gaze.thinking = false;
+            gaze.offset = manual && speech->away;
+        }
+        active = true;
+    } else {
+        bool release_player = speech->active && speech->away && !speech->manual &&
+                              !active && !reserved && frame->smile.allowed;
+        if (speech->active && speech->away && speech->manual) gaze.aim = true;
+        *speech = (speech_face_t){0};
+        // Cancel a look-away on barge-in even while a new angle is pending.
+        bool interrupt = gaze.phase == GAZE_LISTEN && gaze.aim && gaze.offset &&
+                         waiting && !holding && angle < 0 && frame->smile.allowed;
+        bool was_aside = gaze.aside;
+        move = release_player ? (gaze_move_t){1500, 1500, 190} :
+               gaze_tick(&gaze, now, (reserved && !interrupt) || !frame->smile.allowed);
+        frame->cue = face_cue(&gaze, angle >= 0, move.ms != 0);
+        if (was_aside && move.ms && !gaze.offset) frame->cue = FACE_RETURN;
+    }
+    portEXIT_CRITICAL(&focus_lock);
+    if (rejected) ESP_LOGW("doa", "VAD #%u ignored: %s", round_id, inhibited ? "motor lock/power" : "hold");
+    else if (timed_out) ESP_LOGW("doa", "VAD #%u no angle within %d ms", round_id, DOA_REPORT_MS);
+    if (sync && angle >= 0) {
+        ESP_LOGW("doa", "VAD #%u saved angle=%d during synchronous expression", round_id, angle);
+    } else if (angle >= 0) {
+        move = (gaze_move_t){doa_pulse_us(angle), 1500, DOA_MOVE_MS};
+        ESP_LOGW("doa", "VAD #%u applied angle=%d pulse=%u same_anchor=%d", round_id, angle, (unsigned)move.x, previous_anchor == move.x);
+    }
+    if (!move.ms) return !inhibited && (*show || (active && !frame->expression) || waiting || holding);
+    for (int i = 2; i <= 3; ++i) {
+        bool locate = i == 2 && angle >= 0 && !sync;
+        servo_status[i].sequence = (ServoSequence_t){
+            .servo_num = i + 1, .eye_origin = locate ? EYE_DOA : EYE_GAZE,
+            .step_count = 1, .direction = 1, .loop_times = 1,
+            .steps = {{i == 2 ? move.x : move.y, move.ms, locate ? DOA_HOLD_MS : 0, "gaze"}}
+        };
+    }
+    ESP_LOGI("doa", "gaze x=%u y=%u ms=%u", move.x, move.y, move.ms);
     return true;
 }
 
-/* ServoCtrl only, after queued commands. A user expression, reset or stop
- * always wins. Both gestures are one-shot sequences ending at neutral. */
-static void apply_speech_brow(int64_t now_us)
-{
-    static brow_guard_t guard;
-    brow_kind_t kind = brow_take(now_us);
-    if (!kind) return;
-    Servo_status_t *s = &servo_status[4];
-    MotorState state = qmsd_motor_get_state();
-    bool tail = brow_is_blink(kind) &&
-                (state == MOTOR_STATE_SILENT_ING || state == MOTOR_STATE_IDLE) &&
-                brow_owns_tail(now_us);
-    if (s->need_clear || s->sequence.step_count || qmsd_motor_get_lock_status() ||
-        (state != MOTOR_STATE_PLAYER_ING && !tail) || !brow_allowed(&guard, kind, now_us))
-        return;
 
-    /* No rand() here: keep the jaw's random stream independent. */
-    brow_move_t mv = brow_pick(kind, esp_random());
-    if (!mv.pulse) return;
-    s->sequence = (ServoSequence_t){
-        .servo_num = 5, .step_count = 2, .direction = 1, .loop_times = 1,
-        .steps = {
-            {mv.pulse, mv.out_ms, mv.hold_ms, mv.pulse < BR_REST ? "SpeechBlink" : "SpeechBrow"},
-            {BR_REST, mv.back_ms, 0, "SpeechRest"}
-        }
-    };
-    brow_commit(&guard, kind, now_us, mv);
-#ifdef CONFIG_MOUTH_LAB
-    ESP_LOGI("jaw_lab", "brow t=%lld cue=%d pulse=%u out=%u hold=%u back=%u",
-             (long long)now_us, (int)kind, (unsigned)mv.pulse, (unsigned)mv.out_ms,
-             (unsigned)mv.hold_ms, (unsigned)mv.back_ms);
-#endif
+static portMUX_TYPE tag_lock = portMUX_INITIALIZER_UNLOCKED;
+static tag_plan_t reply, standalone_pose;
+
+tag_plan_t face_plan(const char *name, bool standalone)
+{
+    return motion_pick(name, standalone, esp_random());
 }
 
-/* Only ServoCtrl writes channel 5. Never replace a manual or playback motion. */
-static const char listen_owner[] = "ListenBrow";
-static void apply_listen_brow(void)
+void standalone_pose_set(tag_plan_t pose)
 {
-    Servo_status_t *s = &servo_status[4];
-    ServoSequence_t *seq = &s->sequence;
-    MotorState state = qmsd_motor_get_state();
-    if (s->need_clear || qmsd_motor_get_lock_status() ||
-        (state != MOTOR_STATE_SILENT_ING && state != MOTOR_STATE_IDLE)) return;
+    portENTER_CRITICAL(&tag_lock);
+    pose.start = focus_ms();
+    standalone_pose = pose;
+    portEXIT_CRITICAL(&tag_lock);
+}
 
-    /* Holds and blink groups are indivisible. Only the unused neutral
-     * fallback after a completed hold can give way to a fresh pose.
-     * Do not use is_busy: it is false between steps of a blink group. */
-    bool held = seq->step_count == 2 && seq->steps[0].name == listen_owner &&
-                seq->current_step == 1 && !seq->is_transitioning;
-    if (seq->step_count && seq->eye_origin != EYE_AMBIENT && !held) return;
-    if (!held && !listen_active()) return;
+void reply_tag_arm(const char *name)
+{
+    tag_plan_t next = name ? face_plan(name, false) : (tag_plan_t){0};
+    portENTER_CRITICAL(&tag_lock);
+    reply = next;
+    portEXIT_CRITICAL(&tag_lock);
+    if (next.pending) ESP_LOGI("reply_tag", "phase=%u variant=%u strength=%u speed=%u hold=%u duration=%u",
+        next.timing, next.variant, next.strength, next.speed, next.hold, next.duration);
+}
+
+void reply_tag_cancel(void) { reply_tag_arm(NULL); }
+
+bool reply_tag_active(void)
+{
+    portENTER_CRITICAL(&tag_lock);
+    bool active = tag_visible(reply, focus_ms()) || (reply.playing && reply.timing == TAG_AFTER &&
+                  focus_ms() - reply.start < 120000);
+    portEXIT_CRITICAL(&tag_lock);
+    return active;
+}
+
+bool reply_tag_ready(void)
+{
+    portENTER_CRITICAL(&tag_lock);
+    bool ready = tag_allow_audio(&reply, focus_ms());
+    portEXIT_CRITICAL(&tag_lock);
+    return ready;
+}
+
+void reply_tag_finish(void)
+{
+    portENTER_CRITICAL(&tag_lock);
+    if (reply.playing) reply.drained = true;
+    portEXIT_CRITICAL(&tag_lock);
+}
+
+void reply_tag_idle(void)
+{
+    portENTER_CRITICAL(&tag_lock);
+    tag_idle(&reply, focus_ms());
+    portEXIT_CRITICAL(&tag_lock);
+}
+
+// 眨眼只占用 5 号。普通动作不抢占、不积压，保留电源和复位控制。
+static bool blink_blocks_control(const ServoSequence_t *seq)
+{
+    if (!seq->listen_blink) return false;
+    MotorState state = qmsd_motor_get_state();
+    return state != MOTOR_STATE_TURN_ON && state != MOTOR_STATE_TURN_OFF &&
+           state != MOTOR_STATE_RESET_ALL_MOTOR && state != MOTOR_STATE_SLEEP_ING;
+}
+
+// Only ServoCtrl writes these channels. Explicit commands always take precedence.
+static void tag_channel(unsigned number, uint16_t pulse, uint16_t move)
+{
+    ServoSequence_t *seq = &servo_status[number-1].sequence;
+    if (seq->listen_blink) return;
+    if (servo_status[number-1].need_clear || (seq->step_count && seq->eye_origin == EYE_EXPLICIT)) return;
+    if (pulse && seq->eye_origin == REPLY_TAG && seq->step_count && seq->steps[0].target_pulse == pulse) return;
+    if (!pulse && seq->eye_origin != REPLY_TAG) return;
+    uint16_t rest = number <= 2 ? 1100 : 1500;
+    *seq = (ServoSequence_t){
+        .servo_num=number, .eye_origin=pulse ? REPLY_TAG : (number == 1 ? JAW_RETURN : EYE_EXPLICIT),
+        .step_count=1, .direction=1, .loop_times=1,
+        .steps={{pulse ? pulse : rest, move,
+                 pulse ? 6000 : 0, "reply_tag"}}
+    };
+}
+
+static void apply_tag_channels(const tag_plan_t *plan, bool show, uint32_t now)
+{
+    static uint16_t reset_ms;
+    static bool was_sync;
+    bool sync = show && plan->timing == TAG_WITH;
+    bool release_sync = was_sync && !show;
+    was_sync = sync;
+    if (show) reset_ms = plan->reset;
+    static const unsigned channels[] = {1, 2, 5};
+    for (unsigned i=0; i<3; ++i) {
+        unsigned number = channels[i];
+        if (number == 1 && sync) {
+            // 只释放上一次标签遗留的嘴部动作，不发形成、保持或复位脉宽。
+            ServoSequence_t *jaw = &servo_status[0].sequence;
+            if (jaw->eye_origin == REPLY_TAG || jaw->eye_origin == JAW_RETURN) {
+                *jaw = (ServoSequence_t){0};
+                servo_status[0].is_busy = false;
+            }
+            continue;
+        }
+        tag_step_t step = show ? tag_sample(plan, number-1, now) : (tag_step_t){0};
+        ServoSequence_t *seq = &servo_status[number-1].sequence;
+        bool handover = release_sync && number != 1 && seq->eye_origin == REPLY_TAG;
+        tag_channel(number, step.pulse, step.pulse ? step.move : reset_ms);
+        // 回中仅作兜底，允许嘴角和眼皮在本帧直接接回正常算法。
+        if (handover && seq->eye_origin == EYE_EXPLICIT)
+            seq->eye_origin = number == 2 ? CORNER_SMILE : BROW_FACE;
+    }
+}
+
+// ServoCtrl owns channel 5. Only replace a listening pose at the
+// boundary before its return step. A blink group must reopen completely.
+static void apply_listen_brow(ServoSequence_t *seq, face_input_t frame, bool stopped)
+{
+    if (servo_status[4].need_clear || stopped) return;
+    // 单眨也是两步，不能在第二步睁眼前按普通姿态的保持结束处理。
+    if (seq->listen_blink) return;
+    bool owned = seq->step_count && seq->eye_origin == BROW_LISTEN;
+    if (!frame.smile.allowed || frame.smile.phase == GAZE_IDLE ||
+        frame.smile.phase == GAZE_SPEAK ||
+        qmsd_motor_get_state() == MOTOR_STATE_PLAYER_ING) {
+        if (owned) {
+            *seq = (ServoSequence_t){
+                .servo_num=5, .eye_origin=BROW_FACE, .direction=1, .loop_times=1,
+                .step_count=1, .steps={{1500,180,0,"ListenRest"}}
+            };
+        }
+        return;
+    }
+    bool held = owned && seq->step_count == 2 && seq->current_step == 1 &&
+                !seq->is_transitioning;
+    if (seq->step_count && !held && seq->eye_origin != BROW_AMBIENT &&
+        seq->eye_origin != BROW_FACE) return;
+    if (!held && (frame.smile.phase != GAZE_LISTEN || !listen_active())) return;
     listen_move_t mv = listen_take(held, 0);
     if (mv.kind == LN_NONE) return;
 
-    *seq = (ServoSequence_t){.servo_num=5, .direction=1, .loop_times=1};
-    if (mv.kind == LN_PAUSE) {
-        /* 4 or 6 steps fit in ServoSequence_t.steps[10]. */
-        for (unsigned i=0; i<mv.blinks; ++i) {
-            seq->steps[seq->step_count++] = (Step_t){mv.pulse,mv.out,mv.hold,listen_owner};
-            seq->steps[seq->step_count++] = (Step_t){BR_REST,mv.back,mv.open_hold,"ListenOpen"};
-        }
-    } else {
-        seq->step_count = 2;
-        seq->steps[0] = (Step_t){mv.pulse,mv.out,mv.hold,listen_owner};
-        seq->steps[1] = (Step_t){BR_REST,mv.back,0,"ListenRest"};
+    *seq = (ServoSequence_t){
+        .servo_num=5, .eye_origin=BROW_LISTEN, .direction=1, .loop_times=1,
+        .listen_blink=mv.kind == LN_PAUSE
+    };
+    unsigned count = mv.kind == LN_PAUSE ? mv.blinks : 1;
+    for (unsigned i=0; i<count; ++i) {
+        seq->steps[seq->step_count++] = (Step_t){mv.pulse,mv.out,mv.hold,"ListenBrow"};
+        seq->steps[seq->step_count++] = (Step_t){1500,mv.back,mv.open_hold,"ListenRest"};
     }
-#ifdef CONFIG_MOUTH_LAB
-    const char *kind = mv.kind == LN_PAUSE ? "PAUSE" : mv.kind == LN_HIGH ? "HIGH" : "NORMAL";
-    ESP_LOGI("jaw_lab", "listen flags=0x%x pose=%s pulse=%u hold=%u blinks=%u",
-             (unsigned)mv.kind, kind, (unsigned)mv.pulse, (unsigned)mv.hold, (unsigned)mv.blinks);
-#endif
 }
 
 static void servo_sequence_task(void* arg) 
 {
     static Servo_ctl_t rev_msg = {0};
+    smile_state_t smile = {0};
+    mr_pose_t applied_jaw = MR_CLOSED;
+    face_state_t face = {0};
+    speech_face_t speech = {0};
     uint32_t mouth_applied = 0;
     int64_t mouth_ready_us = 0;
 #ifdef CONFIG_MOUTH_LAB
@@ -390,7 +603,27 @@ static void servo_sequence_task(void* arg)
                 }
             }
         }
-        const bool reserving_eyes = focus_poll();
+        uint32_t revision;
+        bool urgent;
+        mr_pose_t pose;
+        const int64_t now_us = esp_timer_get_time();
+        face_audio_t audio;
+        const bool target = mouth_rhythm_poll(now_us, &revision, &pose, &urgent, &audio);
+        face_input_t frame = {
+            .event = audio.event, .generation = audio.generation,
+            .blink_ready = !face.stopped && !face.second_blink &&
+                (uint32_t)(now_us / 1000) - face.last_blink >= BLINK_MIN_MS &&
+                !(servo_status[4].sequence.step_count &&
+                  servo_status[4].sequence.eye_origin == EYE_EXPLICIT)
+        };
+        portENTER_CRITICAL(&tag_lock);
+        bool standalone = standalone_pose.pending;
+        tag_plan_t plan = standalone ? standalone_pose :
+            tag_visual_plan(&reply, servo_status[4].sequence.listen_blink, focus_ms());
+        portEXIT_CRITICAL(&tag_lock);
+        bool show;
+        const bool reserving_eyes = focus_poll(&frame, &speech, audio.pose, &plan, standalone, &show);
+        smile_input_t input = frame.smile;
         // 处理队列消息
         if (xQueueReceive(servo_ctl_queue, &rev_msg, 0) == pdTRUE) 
         {
@@ -402,14 +635,35 @@ static void servo_sequence_task(void* arg)
             switch (rev_msg.servo_type)
             {
             case SERVO_TYPE_STOP:
+                if (servo_num == 2 || servo_num == 5) reply_tag_cancel();
+                if (servo_num == 5) face = (face_state_t){.stopped = true};
+                if (servo_num == 2) smile = (smile_state_t){.stopped = true};
+                if (servo_num == 3 || servo_num == 4) {
+                    portENTER_CRITICAL(&focus_lock);
+                    speech = (speech_face_t){.stopped = true};
+                    gaze = (gaze_t){0};
+                    focus = (doa_gate_t){0};
+                    portEXIT_CRITICAL(&focus_lock);
+                }
                 status->need_clear = true;
                 break;
 
             case SERVO_TYPE_RESET:
             case SERVO_TYPE_CTL:
-                /* A queued idle blink may have raced the first PCM block. */
-                if (servo_num == 5 && seq->eye_origin == EYE_AMBIENT &&
-                    (listen_active() || status->sequence.step_count)) break;
+                if (servo_num == 5) {
+                    if (rev_msg.servo_type == SERVO_TYPE_CTL && blink_blocks_control(&status->sequence)) break;
+                    if (seq->eye_origin == BROW_AMBIENT &&
+                        (input.phase != GAZE_IDLE || face.brow ||
+                         status->sequence.eye_origin == BROW_FACE ||
+                         status->sequence.eye_origin == BROW_LISTEN || listen_active())) break;
+                    face.brow = 0;
+                }
+                if (servo_num == 2) {
+                    if (seq->eye_origin == CORNER_AMBIENT &&
+                        (input.phase != GAZE_IDLE || smile.target ||
+                         status->sequence.eye_origin == CORNER_SMILE)) break;
+                    smile.target = 0; // Explicit expression or reset owns this channel.
+                }
                 if (servo_num == 3 || servo_num == 4) {
                     const ServoSequence_t *x = &servo_status[2].sequence;
                     if (x->step_count && doa_blocks(servo_num, x->eye_origin,
@@ -427,14 +681,37 @@ static void servo_sequence_task(void* arg)
             }
         }
 
-        uint32_t revision;
-        bool urgent;
-        mr_pose_t pose;
-        const int64_t now_us = esp_timer_get_time();
-        const bool target = mouth_rhythm_target(now_us, &revision, &pose, &urgent);
-        const bool explicit_mouth = servo_status[0].sequence.step_count ||
+        apply_tag_channels(&plan, show, frame.now);
+        if (show) {
+            smile.target = 0;
+            face.brow = 0;
+        }
+        ServoSequence_t *brow = &servo_status[4].sequence;
+        if (!show) apply_listen_brow(brow, frame, face.stopped);
+        // 计入自然眨眼间隔，避免整组结束后紧接着补一次自动眨眼。
+        if (brow->listen_blink) face.last_blink = frame.now;
+        bool explicit_brow = show || (brow->step_count &&
+            (brow->eye_origin == EYE_EXPLICIT || brow->eye_origin == BROW_LISTEN));
+        face_move_t expression = face_tick(&face, frame, audio.pose != MR_CLOSED, explicit_brow);
+        if (expression.ms) {
+            *brow = (ServoSequence_t){
+                .servo_num = 5, .eye_origin = BROW_FACE,
+                .step_count = 1, .direction = 1, .loop_times = 1,
+                .steps = {{expression.brow, expression.ms, 0, "dialogue_brow"}}
+            };
+        }
+        // Only the automatic post-tag return may yield to incoming speech.
+        if (target && pose != MR_CLOSED && !servo_status[0].need_clear &&
+            servo_status[0].sequence.eye_origin == JAW_RETURN) {
+            servo_status[0].sequence = (ServoSequence_t){0};
+            servo_status[0].is_busy = false;
+        }
+        // A one-step jaw command still owns the resting PWM after its fade ends.
+        const bool explicit_mouth = (frame.expression && qmsd_motor_action_protected()) ||
+                                    servo_status[0].sequence.step_count ||
                                     servo_status[0].need_clear;
         if (explicit_mouth) {
+            applied_jaw = MR_CLOSED;
             // Explicit expressions and power actions retain ownership.
             if (pose != MR_CLOSED) mouth_applied = 0;
             else if (target) mouth_applied = revision;
@@ -445,12 +722,13 @@ static void servo_sequence_task(void* arg)
             }
 #endif
         } else if (target && revision != mouth_applied &&
-                   (urgent || now_us >= mouth_ready_us)) {
+                   mr_can_move(pose, urgent, now_us, mouth_ready_us)) {
             const int ms = mr_move_ms(pose);
             const uint16_t pulse = mouth_rhythm_pulse(pose);
             if (user_set_fade_with_time(ledc_channel[0].speed_mode, 0, pulse, ms,
                                         LEDC_FADE_NO_WAIT) == ESP_OK) {
                 mouth_applied = revision;
+                applied_jaw = pose;
                 mouth_ready_us = now_us + ms * 1000;
 #ifdef CONFIG_MOUTH_LAB
                 ESP_LOGI("jaw_lab", "t=%lld rev=%u pose=%d pulse=%u fade_ms=%d",
@@ -459,8 +737,21 @@ static void servo_sequence_task(void* arg)
             }
         }
 
-        apply_listen_brow();
-        apply_speech_brow(now_us);
+        input.now = frame.now;
+        input.generation = audio.generation;
+        input.jaw = applied_jaw;
+        if (input.phase == GAZE_IDLE && applied_jaw != MR_CLOSED &&
+            qmsd_motor_get_state() == MOTOR_STATE_PLAYER_ING) input.phase = GAZE_SPEAK;
+        ServoSequence_t *corner = &servo_status[1].sequence;
+        bool explicit_corner = show || (corner->step_count && corner->eye_origin == EYE_EXPLICIT);
+        smile_move_t move = smile_tick(&smile, input, explicit_corner || explicit_mouth);
+        if (move.ms) {
+            *corner = (ServoSequence_t){
+                .servo_num = 2, .eye_origin = CORNER_SMILE,
+                .step_count = 1, .direction = 1, .loop_times = 1,
+                .steps = {{move.pulse, move.ms, 0, "dialogue_smile"}}
+            };
+        }
 
         // 遍历所有舵机通道
         for (int i = 0; i < LEDC_PWM_NUMS; i++) 
@@ -496,7 +787,7 @@ static void servo_sequence_task(void* arg)
             // Allow an in-flight fade to settle, but do not start the next
             // eye step while the speech front end is acquiring an angle.
             if (reserving_eyes && (servo_num == 3 || servo_num == 4) &&
-                seq->eye_origin != EYE_DOA && !seq->is_transitioning) continue;
+                seq->eye_origin != EYE_DOA && seq->eye_origin != EYE_GAZE && !seq->is_transitioning) continue;
 
             // Phase 2: 步骤状态管理
             Step_t* step = &(seq->steps[seq->current_step]);
@@ -511,16 +802,8 @@ static void servo_sequence_task(void* arg)
                     seq->is_transitioning = true;
                     seq->step_start_tick = xTaskGetTickCount();
                     status->is_busy = true;
-#ifdef CONFIG_MOUTH_LAB
-                    if (servo_num == 5 && seq->steps[0].name == listen_owner) {
-                        ESP_LOGI("jaw_lab", "listen applied t=%lld step=%u/%u pulse=%u move=%u hold=%u",
-                                 (long long)now_us, (unsigned)seq->current_step+1,
-                                 (unsigned)seq->step_count, (unsigned)step->target_pulse,
-                                 (unsigned)step->transition_time, (unsigned)step->hold_time);
-                    }
-#endif
                     if (seq->eye_origin == EYE_DOA) {
-                        ESP_LOGI("doa", "DOA focus pulse=%u move_ms=%u hold_ms=%u",
+                        ESP_LOGW("doa", "DOA focus pulse=%u move_ms=%u hold_ms=%u",
                                  (unsigned)step->target_pulse, (unsigned)step->transition_time,
                                  (unsigned)step->hold_time);
                     }

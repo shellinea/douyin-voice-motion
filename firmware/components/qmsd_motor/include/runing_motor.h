@@ -89,6 +89,11 @@ void qmsd_motor_reset_all(void);
 void qmsd_motor_set_status_auto(MotorCmdType type, MotorState new_state, const char* expr_name);
 
 MotorState qmsd_motor_get_state(void);
+bool qmsd_motor_expression_pending(void);
+// Explicit cloud actions yield to voice input, power and reset.
+bool qmsd_motor_queue_action(const char *name, uint32_t duration_ms);
+bool qmsd_motor_action_protected(void);
+void qmsd_motor_interrupt_action(void);
 
 /**
  * @brief 锁定电机

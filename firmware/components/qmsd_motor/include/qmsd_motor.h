@@ -46,7 +46,8 @@ typedef struct {
 
     uint32_t step_start_tick;   // 新增：记录步骤开始时间
     bool is_transitioning;      // 新增：是否正在过渡中
-    uint8_t cycle_counter;      
+    uint8_t cycle_counter;
+    bool listen_blink;          // 5 号倾听眨眼整组保护，序列结束时一并清零
 } ServoSequence_t;
 
 //舵机状态结构体
@@ -118,6 +119,8 @@ esp_err_t start_servo_sequence(uint8_t servo_num, const Step_t* steps, uint8_t s
     uint8_t start_step, bool reverse, uint8_t loops);
 
 // Ambient eye sequences have two steps. ServoCtrl handles DOA directly.
+esp_err_t start_brow_ambient(const Step_t steps[2]);
+esp_err_t start_corner_ambient(const Step_t steps[2]);
 esp_err_t start_eye_sequence(uint8_t servo_num, const Step_t *steps, eye_origin_t origin);
 
 

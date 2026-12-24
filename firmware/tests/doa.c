@@ -1,10 +1,13 @@
 /* Portable checks for the same policy and version classifier used on S3. */
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include "doa_focus.h"
 #include "cias_ota_ver_check.h"
 int main(int argc, char **argv) {
     assert(argc == 3);
+    /* Deployment URL is intentionally not part of the public tests. */
+    assert(D1306_DOA_PENDING == 5);
     for (int i=0; i<256; ++i) {
         uint8_t p[4] = {(uint8_t)i,0,0,0};
         int a = i <= 180 ? i : -1;
@@ -48,21 +51,54 @@ int main(int argc, char **argv) {
     doa_begin(&g, start);
     assert(doa_waiting(&g, start+899));
     assert(doa_poll(&g, start+900, false) == -1 && !doa_waiting(&g, start+900));
+    // A second VAD overrides the previous hold even across the clock wrap.
+    g = (doa_gate_t){0};
+    doa_begin(&g, start);
+    doa_report(&g, 20, start+100);
+    assert(doa_poll(&g,start+100,false)==20);
+    doa_begin(&g,start+400);
+    assert(g.round==2);
+    doa_report(&g,95,start+1290);
+    assert(doa_poll(&g,start+1295,!doa_fresh_vad(&g,start+1295))==-1);
+    assert(doa_poll(&g,start+1310,!doa_fresh_vad(&g,start+1310))==-1);
+    assert(doa_poll(&g,start+1330,!doa_fresh_vad(&g,start+1330))==95);
+    assert(!doa_fresh_vad(&g,start+1340));
     puts("VAD priority, stale angles, expression deadline, centre correction, timeout PASS");
     FILE *f=fopen(argv[1],"rb");
     partition_table_t p;
     assert(f && sizeof p==278 && !fseek(f,0x6000,SEEK_SET));
     assert(fread(&p,sizeof p,1,f)==1 && d1306_is_doa_v202(&p));
-    assert(!d1306_can_migrate(&p));
+    assert(d1306_can_migrate(&p));
     p.user_code2_crc++;
+    assert(!d1306_can_migrate(&p));
     assert(!d1306_is_doa_v202(&p));
     fclose(f);
     f=fopen(argv[2],"rb");
     assert(f && !fseek(f,0x6000,SEEK_SET) && fread(&p,sizeof p,1,f)==1);
     assert(d1306_can_migrate(&p) && !d1306_is_doa_v202(&p));
+    // A relabelled original retains the same layout. A stale checksum
+    // or changed partition must still fail.
     p.soft_ware_version=0x20003;
     assert(!d1306_can_migrate(&p));
+    p.patitiontablechecksum += 3;
+    assert(d1306_can_migrate(&p));
+    p.user_code1_version++;
+    p.patitiontablechecksum++;
+    assert(d1306_can_migrate(&p));
+    p.nv_data_size++;
+    p.patitiontablechecksum++;
+    assert(d1306_source_table_valid(&p) && !d1306_can_migrate(&p));
+    p.nv_data_size--;
+    p.patitiontablechecksum--;
+    p.user_code1_status=0xff;
+    assert(!d1306_can_migrate(&p));
     fclose(f);
-    puts("DOA decode, mapping, priority, 2180 ms, wrap, D1306 2.0.2: PASS");
+    f=fopen("D1306_VER/doa-v2.0.3/D1306_doa_V2.0.3.bin","rb");
+    assert(f && !fseek(f,0x8000,SEEK_SET) && fread(&p,sizeof p,1,f)==1);
+    fclose(f);
+    assert(d1306_is_doa_v203(&p) && !d1306_can_migrate(&p));
+    p.soft_ware_version++;
+    assert(!d1306_is_doa_v203(&p) && !d1306_can_migrate(&p));
+    puts("DOA mapping, 2.0.0/2.0.2 -> 2.0.3, unknown and installed skip PASS");
     return 0;
 }

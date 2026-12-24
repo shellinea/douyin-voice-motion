@@ -1,3 +1,4 @@
+#include "eye_gaze.h"
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -10,8 +11,8 @@
 #include "esp_system.h"
 
 #include "aiha_audio_http.h"
-#include "listen_rhythm.h"
 #include "audio_aac.h"
+#include "listen_rhythm.h"
 #include "audio_hardware.h"
 #include "audio_player_user.h"
 #include "chat_continuous.h"
@@ -20,7 +21,7 @@
 #include "qmsd_wifi.h"
 #include "qmsd_wifi_sta.h"
 
-#include "esp_random.h"
+#include "reply_tag.h"
 #include "qmsd_motor.h"
 #include "runing_motor.h"
 
@@ -76,6 +77,7 @@ static void chat_manual_update_phase(uint8_t phase, uint32_t now, bool fresh_inp
         __atomic_store_n(&g_manual_phase, phase, __ATOMIC_RELEASE);
     }
     portEXIT_CRITICAL(&g_manual_watchdog_lock);
+    if (phase == MANUAL_IDLE) gaze_end();
 }
 
 // Arm only when an actual recording has been submitted, not on wake or ASR.
@@ -195,6 +197,7 @@ void chat_set_skip_first_wakeup(uint8_t skip) {
  */
 void aiha_tts_cb(const char* url, void* user_data) {
     if (__atomic_load_n(&g_manual_phase, __ATOMIC_ACQUIRE) >= MANUAL_RECOVERING) return;
+    gaze_reply_ready();
     ESP_LOGI(TAG, "tts url: %s", url);
     audio_player_play_url(url, 1);
 }
@@ -206,7 +209,7 @@ void aiha_tts_cb(const char* url, void* user_data) {
  * @param new_request 是否为新请求
  * @param status 当前状态
  */
-void audio_http_chunk_mp3_cb(const char* url, uint8_t* data, uint32_t data_len, mp3_req_status_t status) {
+void audio_http_chunk_mp3_cb(const char* url, uint8_t* data, uint32_t data_len, mp3_req_status_t status, const char *tag) {
     static uint8_t raw_mp3_start = 0;
     if (__atomic_load_n(&g_manual_phase, __ATOMIC_ACQUIRE) >= MANUAL_RECOVERING) return;
 
@@ -217,11 +220,12 @@ void audio_http_chunk_mp3_cb(const char* url, uint8_t* data, uint32_t data_len, 
                  status == MP3_REQ_FRAME_FINISH ? "segment" : "end");
     }
 #endif
+    if (status == MP3_REQ_NEW_RAW || (url && url[0])) gaze_reply_ready();
     if (status == MP3_REQ_NEW) {
         raw_mp3_start = 0;
         audio_player_stop_speak();
     } else if (status == MP3_REQ_NEW_RAW) {
-        audio_player_play_url(MP3_URL_FROM_RAW, 1);
+        audio_player_play_reply(MP3_URL_FROM_RAW, tag);
         audio_player_wait_stream_pipeline_running();
         raw_mp3_start = 1;
     }
@@ -230,7 +234,7 @@ void audio_http_chunk_mp3_cb(const char* url, uint8_t* data, uint32_t data_len, 
     }
 
     if (url && url[0]) {
-        audio_player_play_url(url, 1);
+        audio_player_play_reply(url, status == MP3_REQ_NEW ? tag : NULL);
     }
     if (data_len) {
         audio_player_raw_mp3_write((char*)data, data_len);
@@ -334,6 +338,8 @@ static void chat_manual_begin(bool listening) {
     bool was_busy = chat_manual_busy();
     if (!was_busy) g_manual_enter_ms = now;
     g_manual_touch_ms = now;
+    if (listening) gaze_listen();
+    else gaze_end();
     chat_manual_update_phase(listening ? MANUAL_LISTENING : MANUAL_WAITING, now, true);
     __atomic_add_fetch(&user_activity_seq, 1, __ATOMIC_RELAXED);
     if (!was_busy) ESP_LOGI(TAG, "manual busy start: accepted input");
@@ -360,6 +366,7 @@ static void chat_manual_refresh(allinone_status_t status) {
 }
 
 static void chat_manual_recover_dialogue(aac_data_t **recording) {
+    gaze_end();
     ESP_LOGE(TAG, "recovering manual dialogue; stopping old request before releasing owner");
     chat_active = 0;
     chat_continuous = 0;
@@ -406,19 +413,6 @@ static void chat_manual_watchdog_task(void *arg) {
     }
 }
 
-static uint32_t get_wait_expression_time() {
-    uint32_t esp_random_value = esp_random() % 100;
-    if (esp_random_value <= 25) {
-        return 900;
-    } else if (esp_random_value <= 50) {
-        return 1200;
-    } else if (esp_random_value <= 75) {
-        return 1500;
-    }else if (esp_random_value <= 100) {
-        return 1800;
-    }
-    return 1800;
-}
 static MotorState motor_state = MOTOR_STATE_IDLE;
 static MotorState motor_state_last = MOTOR_STATE_IDLE;
 
@@ -435,6 +429,68 @@ static void chat_change_motor_state(MotorState motor_state) {
              : motor_state == MOTOR_STATE_SILENT_ING ? "SILENT_ING"
              : motor_state == MOTOR_STATE_SLEEP_ING  ? "SLEEP_ING"
                                                      : "IDLE");
+}
+
+// Run before blocking playback operations, including wake outside VAD.
+static void chat_interrupt_expression(uint32_t *started)
+{
+    bool had_action = qmsd_motor_action_protected();
+    qmsd_motor_interrupt_action();
+    reply_tag_cancel();
+    if (*started || had_action || qmsd_motor_expression_pending() ||
+        qmsd_motor_get_state() == MOTOR_STATE_EXPRESSION) {
+        standalone_pose_set((tag_plan_t){0});
+        if (*started) audio_hardware_unlock_player();
+        *started = 0;
+        motor_state = MOTOR_STATE_SILENT_ING;
+        chat_change_motor_state(motor_state);
+    }
+}
+
+// Poll while streaming and once more at FINISH before destroying the handle.
+// The request's action mask makes both calls together consume at most once.
+static bool chat_claim_action(bool stop_request) {
+    static const struct { const char *name; uint32_t duration; } actions[] = {
+        [1] = {"张开嘴巴", 5000},
+        [2] = {"闭上嘴巴", 5000},
+        [3] = {"翻个白眼", 5000},
+        [4] = {"眼睛向上", 5000},
+        [5] = {"眼睛向下", 5000},
+        [6] = {"眼睛向左", 5000},
+        [7] = {"眼睛向右", 5000},
+        [8] = {"闭上眼睛", 5000},
+        [9] = {"动一下鼻子", 5000},
+        [10] = {"动一下眉毛", 5000},
+        [11] = {"眨一下眼睛", 5000},
+        [12] = {"Happy", 0},
+        [13] = {"Surprised", 0},
+        [14] = {"Angry", 0},
+        [15] = {"Aggrieved", 0},
+        [16] = {"Sleepy", 0},
+        [17] = {"Disdain", 0},
+        [18] = {"Cute", 0},
+        [19] = {"Quirky", 0},
+        [20] = {"Confident", 0},
+    };
+    char action[256];
+    uint8_t id = 0;
+    if (!aiha_allinone_req_get_xq_action(action, &id)) return false;
+    if (!id || id >= sizeof(actions)/sizeof(actions[0])) {
+        ESP_LOGW(TAG, "Unsupported action id=%u", (unsigned)id);
+        return false;
+    }
+    ESP_LOGI(TAG, "Expression request action=%u", (unsigned)id);
+    if (stop_request) {
+        aiha_allinone_req_stop_all_async();
+        audio_player_stop_and_wait();
+    }
+    reply_tag_cancel();
+    if (!qmsd_motor_queue_action(actions[id].name, actions[id].duration)) {
+        ESP_LOGW(TAG, "Action rejected (locked or queue full): %u", (unsigned)id);
+        return false;
+    }
+    motor_state = MOTOR_STATE_EXPRESSION;
+    return true;
 }
 
 /**
@@ -457,21 +513,11 @@ static void chat_conversation_task(void* arg) {
 
     aiha_allinone_set_asr_finish_cb(chat_cont_asr_finish_cb);
     char expression[256] = {0};
-    char xq_action[256] = {0};
-    uint8_t xq_action_index = 0;
     char set_silent_mode[256] = {0};
     uint8_t set_silent_mode_index = 0;
     uint32_t expression_start_time = 0;
-    uint32_t expression_after_spk = 0;
-
     while (1) {
-        uint32_t esp_random_value = esp_random() % 10;
-        static uint32_t wait_expression_time = 2000;
-        static bool wait_expression_time_init = false;
-        if (!wait_expression_time_init) {
-            wait_expression_time_init = true;
-        }
-
+        const uint32_t wait_expression_time = 6000; // Peek runs for 5500 ms.
         vTaskDelay(pdMS_TO_TICKS(10));
 
         uint32_t manual_now = pdTICKS_TO_MS(xTaskGetTickCount());
@@ -483,7 +529,7 @@ static void chat_conversation_task(void* arg) {
         if (chat_manual_claim_timeout(pdTICKS_TO_MS(xTaskGetTickCount()))) {
             ESP_LOGE(TAG, "manual model wait expired");
             recorder_request_ai = 0;
-            expression_after_spk = 0;
+            reply_tag_cancel();
             if (expression_start_time) {
                 audio_hardware_unlock_player();
                 expression_start_time = 0;
@@ -494,13 +540,19 @@ static void chat_conversation_task(void* arg) {
         if (__atomic_load_n(&g_manual_phase, __ATOMIC_ACQUIRE) >= MANUAL_RECOVERING) continue;
 
         /* 在做表情期间，忽略音频播放数据 */
-        if (expression_start_time > 0) {
-            if (xTaskGetTickCount() - expression_start_time > wait_expression_time) {
+        if (qmsd_motor_action_protected()) {
+            motor_state = MOTOR_STATE_EXPRESSION;
+            if (!expression_start_time && qmsd_motor_get_state() == MOTOR_STATE_EXPRESSION) {
+                audio_hardware_lock_player();
+                expression_start_time = xTaskGetTickCount();
+            }
+        } else if (expression_start_time > 0) {
+            if (xTaskGetTickCount() - expression_start_time > pdMS_TO_TICKS(wait_expression_time)) {
                 audio_hardware_unlock_player();
                 expression_start_time = 0;
                 motor_state_last = MOTOR_STATE_EXPRESSION;
             }
-            if (qmsd_motor_get_state() != MOTOR_STATE_EXPRESSION) {
+            else if (qmsd_motor_get_state() != MOTOR_STATE_EXPRESSION) {
                 expression_start_time = 0;
                 audio_hardware_unlock_player();
                 motor_state_last = MOTOR_STATE_EXPRESSION;
@@ -508,6 +560,9 @@ static void chat_conversation_task(void* arg) {
             }
 
             // ESP_LOGI(TAG, "qmsd_motor_get_state %d", qmsd_motor_get_state());
+        } else if (qmsd_motor_expression_pending()) {
+            // Motor task polls at 100–140 ms. Do not enqueue idle behind the action.
+            motor_state = MOTOR_STATE_EXPRESSION;
         } else if (audio_player_in_running()) { /* 音频播放器在运行 */
             if(audio_hardware_get_player_ignore() == 0) { /* 没有忽略音频播放 */
                 motor_state = MOTOR_STATE_PLAYER_ING;
@@ -516,88 +571,10 @@ static void chat_conversation_task(void* arg) {
         } else { /* 音频播放器不在运行 */
             // ESP_LOGI(TAG, "player not running");
             if (audio_hardware_in_chat() == 0) { /* 不在对话中 */
-                expression_after_spk = 0;
                 motor_state = qmsd_motor_get_state() == MOTOR_STATE_EXPRESSION
-                    ? MOTOR_STATE_EXPRESSION : MOTOR_STATE_SLEEP_ING;
+                    ? MOTOR_STATE_EXPRESSION : reply_tag_active() ? MOTOR_STATE_SILENT_ING : MOTOR_STATE_SLEEP_ING;
             } else {
-                /* 动作消息 */
-                if(aiha_allinone_req_get_xq_action(xq_action, &xq_action_index)) {
-                    ESP_LOGI(TAG, "xq_action: %s, xq_action_index: %d", xq_action, xq_action_index);
-                    /* 动作消息，打断当前播放和请求 */
-                    aiha_allinone_req_stop_all_async();
-                    audio_player_stop_and_wait();
-
-                    motor_state = MOTOR_STATE_EXPRESSION;
-                    switch (xq_action_index) {
-                        case 1:
-                            qmsd_motor_set_expression("张开嘴巴", 5000);
-                            break;
-                        case 2:
-                            qmsd_motor_set_expression("闭上嘴巴", 5000);
-                            break;
-                        case 3:
-                            qmsd_motor_set_expression("翻个白眼", 5000);
-                            break;
-                        case 4:
-                            qmsd_motor_set_expression("眼睛向上", 5000);
-                            break;
-                        case 5:
-                            qmsd_motor_set_expression("眼睛向下", 5000);
-                            break;
-                        case 6:
-                            qmsd_motor_set_expression("眼睛向左", 5000);
-                            break;
-                        case 7:
-                            qmsd_motor_set_expression("眼睛向右", 5000);
-                            break;
-                        case 8:
-                            qmsd_motor_set_expression("闭上眼睛", 5000);
-                            break;
-                        case 9:
-                            qmsd_motor_set_expression("动一下鼻子", 5000);
-                            break;
-                        case 10:
-                            qmsd_motor_set_expression("动一下眉毛", 5000);
-                            break;
-                        case 11:
-                            qmsd_motor_set_expression("眨一下眼睛", 5000);
-                            break;
-                        case 12:
-                            qmsd_motor_set_expression("Happy", 5000);
-                            break;
-                        case 13:
-                            qmsd_motor_set_expression("Surprised", 5000);
-                            break;
-                        case 14:
-                            qmsd_motor_set_expression("Angry", 5000);
-                            break;
-                        case 15:
-                            qmsd_motor_set_expression("Aggrieved", 5000);
-                            break;
-                        case 16:
-                            qmsd_motor_set_expression("Sleepy", 5000);
-                            break;
-                        case 17:
-                            qmsd_motor_set_expression("Disdain", 5000);
-                            break;
-                        case 18:
-                            qmsd_motor_set_expression("Cute", 5000);
-                            break;
-                        case 19:
-                            qmsd_motor_set_expression("Quirky", 5000);
-                            break;
-                        case 20:
-                            qmsd_motor_set_expression("Confident", 5000);
-                            break;
-                        default:
-                            break;
-                    }
-                    /* 丢弃掉content中的表情 */
-                    aiha_allinone_req_get_expression(expression);
-                    wait_expression_time = 5000;  /* 获取表情等待时间 */
-                    // ESP_LOGE(TAG, "set xq_action start %s", xq_action);
-                    vTaskDelay(pdMS_TO_TICKS(20));
-                }
+                chat_claim_action(true);
                 /* 是否设置静默模式 */
                 if (aiha_allinone_req_get_set_silent_mode(set_silent_mode, &set_silent_mode_index)) { 
                     ESP_LOGI(TAG, "set_silent_mode: %s, set_silent_mode_index: %d", set_silent_mode, set_silent_mode_index);
@@ -625,36 +602,11 @@ static void chat_conversation_task(void* arg) {
                     }
                 }
 
-                if(audio_hardware_get_player_ignore() == 0) { /* 忽略音频播放和表情 */
-                    /* 表情消息 */
-                    if (aiha_allinone_req_get_expression(expression)) {
-                        wait_expression_time = get_wait_expression_time();  /* 获取表情等待时间 */
-                        if (esp_random_value < 6) {
-                            motor_state = MOTOR_STATE_EXPRESSION;
-                            audio_player_stop_and_wait();
-                            qmsd_motor_set_expression(expression, wait_expression_time);
-                            ESP_LOGW(TAG, "set expression start %s", expression);
-                            vTaskDelay(pdMS_TO_TICKS(20));
-                        } else {
-                            expression_after_spk = 1;
-                        }
-                    }
-                    
-                    if (chat_cont_get_status() >= CHAT_STATUS_RESPONSE_FINISH) {
-                        if (expression_after_spk) {
-                            expression_after_spk = 0;
-                            vTaskDelay(pdMS_TO_TICKS(300));
-                            motor_state = MOTOR_STATE_EXPRESSION;
-                            audio_player_stop_and_wait();
-                            wait_expression_time = get_wait_expression_time();  /* 获取表情等待时间 */
-                            qmsd_motor_set_expression(expression, wait_expression_time);
-                            ESP_LOGE(TAG, "set expression after spk %s", expression);
-                            vTaskDelay(pdMS_TO_TICKS(20));
-                        }
-                    }
-                }    
-
-                if (qmsd_motor_get_state() == MOTOR_STATE_EXPRESSION) {
+                if (qmsd_motor_action_protected() || qmsd_motor_expression_pending()) {
+                    motor_state = MOTOR_STATE_EXPRESSION;
+                } else if (qmsd_motor_get_state() == MOTOR_STATE_EXPRESSION) {
+                    // Fast dequeue can skip the pending branch entirely.
+                    motor_state = MOTOR_STATE_EXPRESSION;
                     expression_start_time = xTaskGetTickCount();  /* 记录表情开始时间 */
                     audio_hardware_lock_player();
                     ESP_LOGI(TAG, "lock pcm");
@@ -708,6 +660,7 @@ static void chat_conversation_task(void* arg) {
         if (chat_active == 1) {
             if (audio_hardware_get_wakeup()) {
                 if (!skip_first_wakeup) {
+                    chat_interrupt_expression(&expression_start_time);
                     chat_manual_begin(true);
                     vad_wakeup_detected = 1;
                     ESP_LOGI(TAG, "wakeup detected during VAD");
@@ -718,6 +671,7 @@ static void chat_conversation_task(void* arg) {
             }
 
             if (audio_hardware_get_command_word_detect()) {
+                chat_interrupt_expression(&expression_start_time);
                 chat_manual_begin(true);
                 vad_command_detected = 1;
                 vad_command_word_id = audio_hardware_get_command_word_id();
@@ -728,6 +682,7 @@ static void chat_conversation_task(void* arg) {
             // 非VAD期间，立即处理唤醒词（用户可能在任何时候说唤醒词）
             if (audio_hardware_get_wakeup()) {
                 if (!skip_first_wakeup) {
+                    chat_interrupt_expression(&expression_start_time);
                     chat_manual_begin(false);
                     ESP_LOGI(TAG, "wakeup detected outside VAD - immediate processing");
                     // 打断当前播放和请求
@@ -749,6 +704,7 @@ static void chat_conversation_task(void* arg) {
 
             // 非VAD期间，立即处理命令词
             if (audio_hardware_get_command_word_detect()) {
+                chat_interrupt_expression(&expression_start_time);
                 chat_manual_begin(false);
                 uint32_t immediate_command_word_id = audio_hardware_get_command_word_id();
                 ESP_LOGI(TAG, "command word detected outside VAD - immediate processing: %" PRIx32, immediate_command_word_id);
@@ -788,13 +744,17 @@ static void chat_conversation_task(void* arg) {
         }
 
 
-        // 结束优先级比开始要高
+        // An end still wins over a simultaneous start for chat state.
+        if ((event & (CHAT_EVENT_SINGLE_CHAT_START | CHAT_EVENT_CONTINUOUS_CHAT_START)) &&
+            !(event & (CHAT_EVENT_SINGLE_CHAT_END | CHAT_EVENT_CONTINUOUS_CHAT_END))) {
+            chat_interrupt_expression(&expression_start_time);
+        }
         if (event & CHAT_EVENT_SINGLE_CHAT_END) {
             if (chat_active == 0) {
                 ESP_LOGE(TAG, "single chat end, but chat_active is 0");
                 continue;
             }
-            expression_after_spk = 0;
+            reply_tag_cancel();
             chat_continuous = 0;
             recorder_request_ai = 1;
             ESP_LOGI(TAG, "single chat end");
@@ -816,6 +776,7 @@ static void chat_conversation_task(void* arg) {
                 // 重置标志和状态
                 vad_wakeup_detected = 0;
                 chat_active = 0;
+                gaze_end();
                 recorder_request_ai = 0;
             } else if (vad_command_detected) {
                 ESP_LOGI(TAG, "Processing command word detected after VAD end: %" PRIx32, vad_command_word_id);
@@ -836,23 +797,25 @@ static void chat_conversation_task(void* arg) {
                 vad_command_detected = 0;
                 vad_command_word_id = 0;
                 chat_active = 0;
+                gaze_end();
                 recorder_request_ai = 0;
             }
         } else if (event & CHAT_EVENT_CONTINUOUS_CHAT_END) {
             xEventGroupSetBits(chat_event_group, CHAT_EVENT_CONTINUOUS_CHAT_ENDING);
+            gaze_end();
             ESP_LOGI(TAG, "continuous chat end");
             chat_active = 0;
             chat_continuous = 0;
             aiha_allinone_req_stop_all_async();
             audio_player_stop_and_wait();
-            expression_after_spk = 0;
+            reply_tag_cancel();
         } else if (event & CHAT_EVENT_CONTINUOUS_CHAT_START) {
             ESP_LOGI(TAG, "continuous chat start");
             chat_manual_begin(true);
             chat_active = 1;
             chat_continuous = 1;
             audio_player_stop_and_wait();
-            expression_after_spk = 0;
+            reply_tag_cancel();
         } else if (event & CHAT_EVENT_SINGLE_CHAT_START) {
             ESP_LOGI(TAG, "single chat start");
             chat_manual_begin(true);
@@ -860,7 +823,7 @@ static void chat_conversation_task(void* arg) {
             chat_active = 1;
             aiha_allinone_req_stop_all_async();
             audio_player_stop_and_wait();
-            expression_after_spk = 0;
+            reply_tag_cancel();
         }
 
         if (chat_active == 1 && aac_data == NULL) {
@@ -873,6 +836,7 @@ static void chat_conversation_task(void* arg) {
         // 获取当前allinone状态
         allinone_status_t allinone_status = aiha_allinone_get_status();
         chat_manual_request_observed(allinone_status);
+        if (allinone_status == ALLINONE_STATUS_ERROR && !chat_active) gaze_end();
         // An incomplete response can leave the raw player open forever.
         // Join and confirm actual stop using the existing recovery path.
         if (allinone_status == ALLINONE_STATUS_ERROR && !chat_active &&
@@ -880,7 +844,7 @@ static void chat_conversation_task(void* arg) {
             chat_manual_claim_stream_error(pdTICKS_TO_MS(xTaskGetTickCount()))) {
             ESP_LOGE(TAG, "manual audio stream failed before stop");
             recorder_request_ai = 0;
-            expression_after_spk = 0;
+            reply_tag_cancel();
             if (expression_start_time) {
                 audio_hardware_unlock_player();
                 expression_start_time = 0;
@@ -895,6 +859,25 @@ static void chat_conversation_task(void* arg) {
             } else {
                 if (allinone_status == ALLINONE_STATUS_ERROR && aiha_allinone_get_error_code() == ALLINONE_ERROR_CODE_HTTP_ERROR) {
                     audio_player_play_url(MP3_URL_FROM_FILE "/littlefs/chat_failed.mp3", 1);
+                }
+                // Claim before stop_all destroys the handle. A TTS end event can
+                // arrive even when the server returned only an expression.
+                if (allinone_status == ALLINONE_STATUS_FINISH &&
+                    audio_hardware_in_chat() && chat_claim_action(false)) {
+                    chat_change_motor_state(MOTOR_STATE_EXPRESSION);
+                } else if (allinone_status == ALLINONE_STATUS_FINISH &&
+                           audio_hardware_in_chat() && !audio_hardware_get_player_ignore() &&
+                           !qmsd_motor_action_protected() && aiha_allinone_req_get_expression(expression)) {
+                    const char *name = standalone_tag_name(expression);
+                    if (name) {
+                        reply_tag_cancel();
+                        ESP_LOGI(TAG, "Standalone expression %s", name);
+                        motor_state = MOTOR_STATE_EXPRESSION;
+                        qmsd_motor_set_expression(name, 0);
+                        chat_change_motor_state(MOTOR_STATE_EXPRESSION);
+                    } else {
+                        ESP_LOGW(TAG, "Unsupported standalone expression");
+                    }
                 }
                 chat_cont_set_status(CHAT_STATUS_RESPONSE_FINISH);
                 aiha_allinone_req_stop_all_async();
@@ -974,6 +957,7 @@ static void chat_conversation_task(void* arg) {
             // audio_player_play_url(MP3_URL_FROM_FILE "/littlefs/vad_end.mp3", 1);
             aac_data = NULL;
             recorder_request_ai = 0;
+            gaze_request();
             chat_manual_request_submitted(pdTICKS_TO_MS(xTaskGetTickCount()));
             aiha_allinone_req_write_audio_finish();
 
@@ -1038,7 +1022,6 @@ static void audio_raw_to_aac_task(void* arg) {
         int len = audio_hardware_data_read((char*)data, data_len);
         if (len > 0) {
             audio_aac_raw_data_in(data, len);
-            /* AAC gets the bytes first. No second ring-buffer reader. */
             listen_feed(session, data, (size_t)len);
         } else {
             vTaskDelay(pdMS_TO_TICKS(10));

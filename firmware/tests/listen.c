@@ -21,13 +21,16 @@ static void expect_pose(listen_kind_t kind, unsigned bits)
     assert(m.kind==kind && m.blinks==0);
     unsigned base=kind==LN_HIGH ? 1900 : 900;
     assert(m.pulse==base+50*((bits>>1)%3));
-    assert(m.hold==((bits&1)?2000:1000));
+    const unsigned normal[]={100,200,350}, high[]={100,180,300}, holds[]={500,1000,2000};
+    assert(m.out==(kind==LN_HIGH ? high : normal)[bits/6%3]);
+    assert(m.hold==holds[bits/18%3] && m.back==180 && m.open_hold==0);
     assert(!listen_take(false,bits).pulse);
 }
 
 int main(void)
 {
-    for (unsigned bits=0; bits<6; ++bits) {
+    /* One full cycle for poses (54) and pause groups (12). */
+    for (unsigned bits=0; bits<108; ++bits) {
         listen_vad(true);
         feed(0,200);
         assert(!listen_take(false,bits).pulse);
@@ -45,10 +48,15 @@ int main(void)
         assert(!listen_take(false,bits).pulse);
         feed(0,1);
         listen_move_t blink=listen_take(false,bits);
-        assert(blink.kind==LN_PAUSE && blink.blinks==2+(bits&1));
+        assert(blink.kind==LN_PAUSE && blink.blinks==1+(bits&1));
         assert(blink.pulse==600+25*((bits>>1)%3));
         unsigned ms=(blink.out+blink.hold+blink.back+blink.open_hold+20)*blink.blinks;
-        assert(ms>=850 && ms<=1000);
+        bool slow=bits/6%2;
+        assert(blink.out==(slow ? 500 : 120));
+        assert(blink.hold==(slow ? 200 : 60));
+        assert(blink.back==(slow ? 600 : 140));
+        assert(blink.open_hold==(slow ? 180 : 100));
+        assert(ms==(slow ? 1500 : 440)*blink.blinks);
         feed(0,400);
         assert(!listen_take(false,bits).pulse);
         feed(2400,45);
@@ -92,7 +100,7 @@ int main(void)
     feed(2500,80);
     feed(0,15);
     listen_vad(false);
-    assert(listen_take(true,1).blinks==3);
+    assert(listen_take(true,1).blinks==2);
     assert(!listen_take(true,1).pulse);
     listen_vad(true);
     feed(2500,80);
@@ -104,5 +112,5 @@ int main(void)
     listen_vad(false);
     listen_vad(true);
     assert(!listen_take(true,1).pulse);
-    puts("V5 three poses: split PCM, sustained high, onset, accent, latest only, 1/2 s, 2/3 blinks, pause dedup and VAD reset PASS");
+    puts("V5: 27 variants per pose, 12 blink groups, split PCM, onset, accent, latest only, pause dedup and VAD reset PASS");
 }

@@ -50,7 +50,7 @@ endif()
 # 版本号 2026-05-26  v1.3.3 大机器人
 # 版本号 2026-09-15  v1.4.0 大机器人
 # 版本号 2026-11-09  v1.4.3 大机器人
-set(SOFT_VERSION "v1.4.0")
+set(SOFT_VERSION "v1.4.1")
 add_definitions(-DSOFT_VERSION="${SOFT_VERSION}")
 
 

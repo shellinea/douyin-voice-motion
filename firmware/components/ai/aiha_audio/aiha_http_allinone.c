@@ -59,8 +59,29 @@ static esp_err_t write_chunk_manual(esp_http_client_handle_t client, const uint8
     return ESP_OK;
 }
 
+// Keep an incomplete leading tag (including '<') private until '>' arrives.
+// expression_mask remains zero, so audio never sees a partial tag.
+static bool capture_expression(char *name, size_t capacity, const char *chunk)
+{
+    const char *p = chunk + strspn(chunk, " \t\r\n");
+    size_t n = strlen(name);
+    if (*p == '<') n = 0;
+    else if (!n) return false;
+    else p = chunk;
+    while (*p && *p != '>') {
+        if (n + 1 >= capacity || (n && *p == '<')) {
+            name[0] = 0;
+            return false;
+        }
+        name[n++] = *p++;
+    }
+    name[n] = 0;
+    if (!*p) return false;
+    memmove(name, name + 1, n);
+    return n > 1;
+}
+
 static void aiha_http_allinone_update_with_rsp(aiha_allinone_handle_t* handle, respond_data_t* rsp) {
-    char answer_content[256];
 
     xSemaphoreTake(aiha_allinone_semaphore, portMAX_DELAY);
     if (xEventGroupGetBits(handle->event) & EVENT_REQUEST_NEED_EXIT) {
@@ -96,22 +117,11 @@ static void aiha_http_allinone_update_with_rsp(aiha_allinone_handle_t* handle, r
             uint32_t answer_len = strlen(handle->answer);
             uint32_t rsp_len = strlen(rsp->answer);
             if (answer_len + rsp_len < sizeof(handle->answer)) {
-                // 提取handle->answer被<>包裹的内容, 打印出来，避免内存溢出
-                char* start = strstr(rsp->answer, "<");
-                char* end = strstr(rsp->answer, ">");
-                if (start == rsp->answer && start && end) {
-                    if (end - start - 1 < sizeof(answer_content)) {
-                        strncpy(answer_content, start + 1, end - start - 1);
-                        answer_content[end - start - 1] = '\0';
-                        sprintf(handle->expression, "%s", answer_content);
-                        if (handle->expression_mask == 0) {
-                            handle->expression_mask = 1;
-                            if (g_expression_cb) {
-                                g_expression_cb(answer_content);
-                            }
-                        }
-                        ESP_LOGI(TAG, "expression: %s", answer_content);
-                    }
+                if (!handle->expression_mask &&
+                    capture_expression(handle->expression, sizeof(handle->expression), rsp->answer)) {
+                    handle->expression_mask = 1;
+                    if (g_expression_cb) g_expression_cb(handle->expression);
+                    ESP_LOGI(TAG, "expression: %s", handle->expression);
                 }
 
                 strncat(handle->answer, rsp->answer, AI_RSP_STRING_SIZE - 2);
@@ -123,11 +133,11 @@ static void aiha_http_allinone_update_with_rsp(aiha_allinone_handle_t* handle, r
         xEventGroupSetBits(handle->event, ALLINONE_STATUS_ANSWER_TEXT_VALID);
     }
 
-    if (rsp->audio_data) {
+    if (rsp->audio_data && rsp->audio_data[0]) {
         uint8_t new_request = (xEventGroupGetBits(handle->event) & ALLINONE_STATUS_ANSWER_MP3_VALID) ? 0 : 1;
         xEventGroupSetBits(handle->event, ALLINONE_STATUS_ANSWER_MP3_VALID);
         if (handle->mp3_cb != NULL && new_request) {
-            handle->mp3_cb(NULL, NULL, 0, MP3_REQ_NEW_RAW);
+            handle->mp3_cb(NULL, NULL, 0, MP3_REQ_NEW_RAW, handle->expression_mask == 1 ? handle->expression : NULL);
         }
         size_t olen = 0;
         mbedtls_base64_decode(handle->audio_data + handle->audio_data_len,
@@ -139,6 +149,7 @@ static void aiha_http_allinone_update_with_rsp(aiha_allinone_handle_t* handle, r
             handle->audio_frame_finish_offset = handle->audio_data_len;
             handle->audio_frame_finish_len = olen;
         }
+        if (olen) handle->reply_has_audio = true;
         handle->audio_data_len += olen;
         ESP_LOGD(TAG, "audio_data_len: %" PRIu32, handle->audio_data_len);
     }
@@ -147,7 +158,8 @@ static void aiha_http_allinone_update_with_rsp(aiha_allinone_handle_t* handle, r
         uint8_t new_request = (xEventGroupGetBits(handle->event) & ALLINONE_STATUS_ANSWER_MP3_VALID) ? 0 : 1;
         xEventGroupSetBits(handle->event, ALLINONE_STATUS_ANSWER_MP3_VALID);
         if (handle->mp3_cb != NULL) {
-            handle->mp3_cb(rsp->mp3_url, NULL, 0, new_request ? MP3_REQ_NEW : MP3_REQ_RUNNING);
+            handle->reply_has_audio = true;
+            handle->mp3_cb(rsp->mp3_url, NULL, 0, new_request ? MP3_REQ_NEW : MP3_REQ_RUNNING, handle->expression_mask == 1 ? handle->expression : NULL);
         }
     }
 
@@ -332,6 +344,7 @@ retry:
                 bool edit_answer = g_asr_finish_cb(handle->question, handle->answer);
                 if (edit_answer) {
                     xEventGroupSetBits(handle->event, ALLINONE_STATUS_ANSWER_TEXT_VALID | ALLINONE_STATUS_ANSWER_MP3_VALID);
+                    handle->reply_has_audio = true;
                     aiha_request_tts(handle->answer, NULL);
                     goto exit;
                 }
@@ -344,25 +357,25 @@ retry:
                 if (handle->audio_frame_finish_offset) {
                     mp3_cb = handle->mp3_cb;
                     if (mp3_cb) {
-                        mp3_cb(NULL, handle->audio_data, handle->audio_data_len, MP3_REQ_RUNNING);
+                        mp3_cb(NULL, handle->audio_data, handle->audio_data_len, MP3_REQ_RUNNING, NULL);
                     }
                     mp3_cb = handle->mp3_cb;
                     if (mp3_cb) {
-                        mp3_cb(NULL, NULL, 0, MP3_REQ_FRAME_FINISH);
+                        mp3_cb(NULL, NULL, 0, MP3_REQ_FRAME_FINISH, NULL);
                     }
                 } else {
                     mp3_cb = handle->mp3_cb;
                     if (mp3_cb) {
-                        mp3_cb(NULL, handle->audio_data, handle->audio_frame_finish_len, MP3_REQ_RUNNING);
+                        mp3_cb(NULL, handle->audio_data, handle->audio_frame_finish_len, MP3_REQ_RUNNING, NULL);
                     }
                     mp3_cb = handle->mp3_cb;
                     if (mp3_cb) {
-                        mp3_cb(NULL, NULL, 0, MP3_REQ_FRAME_FINISH);
+                        mp3_cb(NULL, NULL, 0, MP3_REQ_FRAME_FINISH, NULL);
                     }
                     handle->audio_data_len = handle->audio_data_len - handle->audio_frame_finish_len;
                     mp3_cb = handle->mp3_cb;
                     if (mp3_cb) {
-                        mp3_cb(NULL, handle->audio_data + handle->audio_frame_finish_len, handle->audio_data_len, MP3_REQ_RUNNING);
+                        mp3_cb(NULL, handle->audio_data + handle->audio_frame_finish_len, handle->audio_data_len, MP3_REQ_RUNNING, NULL);
                     }
                 }
                 handle->audio_frame_finish_len = 0;
@@ -370,7 +383,7 @@ retry:
             } else {
                 mp3_cb = handle->mp3_cb;
                 if (mp3_cb) {
-                    mp3_cb(NULL, handle->audio_data, handle->audio_data_len, MP3_REQ_RUNNING);
+                    mp3_cb(NULL, handle->audio_data, handle->audio_data_len, MP3_REQ_RUNNING, NULL);
                 }
             }
 
@@ -380,7 +393,7 @@ retry:
     handle->skip_data = 1;
     mp3_cb = handle->mp3_cb;
     if (mp3_cb) {
-        mp3_cb(NULL, handle->audio_data, handle->audio_data_len, MP3_REQ_FINISH);
+        mp3_cb(NULL, handle->audio_data, handle->audio_data_len, MP3_REQ_FINISH, NULL);
     }
     // 发送请求并等待响应
     err = esp_http_client_perform(client);
@@ -693,7 +706,11 @@ bool aiha_allinone_req_get_expression(char* expression) {
     uint8_t valid = 0;
     xSemaphoreTake(aiha_allinone_semaphore, portMAX_DELAY);
     if (aiha_allinone_handle_current != NULL) {
-        if (aiha_allinone_handle_current->expression_mask == 1) {
+        // Chat consumes only a standalone expression. Audio owns its own tag.
+        if (!aiha_allinone_handle_current->reply_has_audio &&
+            !aiha_allinone_handle_current->xq_action_mask &&
+            !aiha_allinone_handle_current->set_silent_mode_mask &&
+            aiha_allinone_handle_current->expression_mask == 1) {
             valid = 1;
             strncpy(expression, aiha_allinone_handle_current->expression, 256 - 1);
             aiha_allinone_handle_current->expression_mask = 2;

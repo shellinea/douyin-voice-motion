@@ -4,8 +4,8 @@ import sys
 from pathlib import Path
 
 image = Path(sys.argv[1]).read_bytes()
-if hashlib.sha256(image).hexdigest() != "56da4e4a9464f53e8965847da97e7ade7328ff586bc297abab8d5229383a3366":
-    raise SystemExit("D1306 DOA 2.0.2 image hash mismatch")
+if hashlib.sha256(image).hexdigest() != "688b79fc128bcb17418616dc3ccb2e8c67782d07440b406009948eb669065521":
+    raise SystemExit("D1306 DOA 2.0.3 image hash mismatch")
 with Path(sys.argv[2]).open("w", encoding="ascii") as out:
     print(f"#define D1306_IMAGE_SIZE {len(image)}U", file=out)
     print('_Static_assert(OTA_INVALID_HEAD_LENGTH == 32768 && OTA_PACK_LENGTH == 4096, "D1306 packet layout");', file=out)

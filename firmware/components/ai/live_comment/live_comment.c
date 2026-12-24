@@ -1,3 +1,4 @@
+#include "reply_tag.h"
 #include "live_comment.h"
 #include "sdkconfig.h"
 
@@ -168,13 +169,9 @@ static bool playback_complete(uint32_t play_gen) {
 }
 
 static const char *valid_expression(const cJSON *item) {
-    static const char *const names[] = {
-        "Happy", "Surprised", "Angry", "Aggrieved", "Sleepy", "Disdain",
-        "Cute", "Quirky", "Confident", "GradualOpenEyes", "Peek",
-    };
     if (cJSON_IsString(item) && item->valuestring) {
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            if (strcmp(item->valuestring, names[i]) == 0) return names[i];
+        for (size_t i = 0; i < sizeof(tag_profiles)/sizeof(tag_profiles[0]); ++i) {
+            if (!strcasecmp(item->valuestring, tag_profiles[i].name)) return tag_profiles[i].name;
         }
     }
     return "Happy";
@@ -211,7 +208,14 @@ static play_result_t play_task(const cJSON *root, bool *started_out) {
     if (!stop_output_confirmed()) return PLAY_RESULT_START_FAILED;
 
     uint32_t force_before = audio_hardware_get_force_stop_seq();
-    audio_player_play_url(url->valuestring, 1);
+    const char *expression_name = valid_expression(expression);
+#ifdef CONFIG_MOUTH_LAB
+    // Only lab tasks skip the initial expression; a manual conversation is unchanged.
+    const bool skip_pose = strncmp(s_lease.task_id, "lab-", 4) == 0;
+#else
+    const bool skip_pose = false;
+#endif
+    audio_player_play_reply(url->valuestring, skip_pose ? NULL : expression_name);
     uint32_t play_gen = audio_player_generation();
 
     uint32_t begin = now_ms();
@@ -233,20 +237,6 @@ static play_result_t play_task(const cJSON *root, bool *started_out) {
     s_lease.started_ack = true;
     send_ack("started", NULL, false);
 
-    const char *expression_name = valid_expression(expression);
-#ifdef CONFIG_MOUTH_LAB
-    // Only lab tasks skip the initial expression; a manual conversation is unchanged.
-    const bool skip_pose = strncmp(s_lease.task_id, "lab-", 4) == 0;
-#else
-    const bool skip_pose = false;
-#endif
-    if (!skip_pose && !chat_manual_busy()) {
-        ESP_LOGI(TAG, "expression %s for %s", expression_name, s_lease.task_id);
-        qmsd_motor_set_expression(expression_name, 5000);
-    }
-
-    bool expression_started = false;
-    bool speech_restored = false;
     begin = now_ms();
     while (true) {
         if (chat_manual_busy()) return PLAY_RESULT_PREEMPTED;
@@ -256,13 +246,6 @@ static play_result_t play_task(const cJSON *root, bool *started_out) {
         if (now_ms() - begin > max_ms) {
             ESP_LOGE(TAG, "playback timeout after %" PRIu32 " ms", max_ms);
             return PLAY_RESULT_TIMEOUT;
-        }
-        MotorState motor = qmsd_motor_get_state();
-        if (motor == MOTOR_STATE_EXPRESSION) {
-            expression_started = true;
-        } else if (expression_started && !speech_restored && motor == MOTOR_STATE_IDLE) {
-            qmsd_motor_set_state(MOTOR_STATE_PLAYER_ING);
-            speech_restored = true;
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }

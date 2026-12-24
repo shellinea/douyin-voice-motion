@@ -1,3 +1,4 @@
+#include "reply_tag.h"
 #include "esp_audio.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
@@ -556,7 +557,17 @@ esp_err_t audio_player_raw_mp3_write_finish(void) {
  * @brief 播放指定URL的音频
  * @param url 音频URL
  */
+static void play_tagged(const char* url, uint8_t restart, const char *tag);
+
 void audio_player_play_url(const char* url, uint8_t restart) {
+    play_tagged(url, restart, NULL);
+}
+
+void audio_player_play_reply(const char *url, const char *tag) {
+    play_tagged(url, 1, tag);
+}
+
+static void play_tagged(const char* url, uint8_t restart, const char *tag) {
     if (url == NULL || g_mp3_url_queue == NULL) {
         return;
     }
@@ -582,8 +593,10 @@ void audio_player_play_url(const char* url, uint8_t restart) {
     }
 
     // 发送到队列
+    if (restart) reply_tag_arm(tag);
     if (xQueueSend(g_mp3_url_queue, &url_copy, 0) != pdTRUE) {
         ESP_LOGE(TAG, "URL queue is full, dropping URL: %s", url_copy);
+        if (restart) reply_tag_cancel();
         free(url_copy);
     }
 

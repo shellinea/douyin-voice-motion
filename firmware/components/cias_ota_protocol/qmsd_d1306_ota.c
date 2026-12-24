@@ -87,7 +87,7 @@ bool qmsd_d1306_ota_update_firmware_from_url(const char *firmware_url)
     uint32_t initial_heap = esp_get_free_heap_size();
     ESP_LOGI(TAG, "Free heap before OTA update: %lu bytes", initial_heap);
     
-    // 直接调用流式OTA URL升级函数
+    // 按下位机请求流式下载并逐包校验
     bool result = cias_ota_start_update_from_url(firmware_url);
     
     // 记录OTA完成后的内存状态

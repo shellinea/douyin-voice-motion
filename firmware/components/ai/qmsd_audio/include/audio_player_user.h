@@ -45,6 +45,7 @@ void audio_player_set_output_ctrl(audio_output_ctrl_t output_ctrl);
 void audio_player_stop_speak();
 
 // restart: 1: 停止上一次的播放
+void audio_player_play_reply(const char *url, const char *tag);
 void audio_player_play_url(const char* url, uint8_t restart);
 
 int audio_player_in_running(void);

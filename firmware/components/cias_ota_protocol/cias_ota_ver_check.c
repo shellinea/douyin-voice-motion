@@ -9,6 +9,7 @@
 #include "nvs.h"
 #include "storage_nvs.h"
 #include "string.h"
+#include <stdio.h>
 #include "cias_ota_ver_check.h"
 #include "cias_uart.h"
 extern void set_d1306_ver_flag(bool flag);
@@ -39,6 +40,20 @@ bool d1306_ota_check(partition_table_t *partition_table)
         return false;
     }
     
+#ifdef D1306_TABLE_ONLY
+    _Static_assert(sizeof(partition_table_t)==278, "unexpected D1306 table size");
+    const uint8_t *raw = (const uint8_t *)partition_table;
+    for (unsigned i=0; i<sizeof(*partition_table); i+=32) {
+        char line[65];
+        unsigned n=0;
+        while (n<32 && i+n<sizeof(*partition_table)) {
+            snprintf(line+2*n,3,"%02x",raw[i+n]);
+            ++n;
+        }
+        ESP_LOGW(TAG,"D1306_TABLE %u %s",i,line);
+    }
+    return false;
+#endif
     ESP_LOGI(TAG, "manu_facturer_id: %" PRIu32, partition_table->manu_facturer_id);
     ESP_LOGI(TAG, "product_id: %" PRIu32 "%" PRIu32, partition_table->product_id[0], partition_table->product_id[1]);
     ESP_LOGI(TAG, "hard_ware_name = %s", (char *)partition_table->hard_ware_name);
@@ -73,14 +88,17 @@ bool d1306_ota_check(partition_table_t *partition_table)
 
     ESP_LOGI(TAG, "patitiontablechecksum = %u",   partition_table->patitiontablechecksum);
     
-    if (d1306_is_doa_v202(partition_table)) {
-        ESP_LOGI(TAG, "D1306 DOA 2.0.2 already installed");
+    if (d1306_is_doa_v203(partition_table)) {
+        ESP_LOGI(TAG, "D1306 DOA 2.0.3 already installed");
         return false;
     }
     if (!d1306_can_migrate(partition_table)) {
-        ESP_LOGW(TAG, "Unrecognized D1306 image, skipping automatic migration");
+        ESP_LOGW(TAG, "Incompatible D1306 layout, content or table integrity; skipping OTA");
         return false;
     }
+    ESP_LOGI(TAG, "D1306 source layout compatible (%s), target 2.0.3, query_only=%u",
+             partition_table->user_code2_offset == 262144 ? "V100" : "2.0.2",
+             (unsigned)recheck_only);
     return !recheck_only && FIRMWARE_URL[0];
 }
 // ota结束音频播放标志

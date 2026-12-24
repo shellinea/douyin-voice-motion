@@ -1,6 +1,7 @@
+#include "reply_tag.h"
+#include "eye_gaze.h"
 #include "mouth_rhythm.h"
 #include "doa_focus.h"
-#include "listen_rhythm.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -9,6 +10,7 @@
 
 #include "string.h"
 
+#include "listen_rhythm.h"
 #include "audio_hardware.h"
 #include "qmsd_board_pin.h"
 #include "qmsd_post_file.h"
@@ -146,6 +148,7 @@ typedef struct {
 static EventGroupHandle_t hardware_event = NULL;
 static ringbuf_handle_t rb_pcm_stream = NULL;
 static uint8_t d130x_player_idle = 0;
+static volatile bool waiting_for_pose;  // A held payload still counts as queued audio.
 static volatile uint32_t force_stop_seq = 0;
 static RingbufHandle_t rb_mp3_stream = NULL;
 static audio_hardware_command_word_detect_cb_t command_word_detect_cb = NULL;
@@ -208,6 +211,7 @@ void audio_hardware_task(void* arg) {
     ESP_LOGI(TAG, "rb_pcm_stream created successfully, size=%d", rb_pcm_stream_capacity);
     uint32_t player_start_ticks = 0;
     int8_t mp3_need_start = 0;
+    bool discard_held_stream = false;
     uint32_t count = 0;
 
 
@@ -218,6 +222,7 @@ void audio_hardware_task(void* arg) {
         }
         if (mp3_frame_size == 2 && mp3_frame_data[0] == 0xA5 && mp3_frame_data[1] == 0xFA) {
             if (d130x_player_idle == 1) {
+                discard_held_stream = false;
                 ESP_LOGI(TAG, "mp3 frame start");
                 d130x_player_idle = 0;
                 player_start_ticks = xTaskGetTickCount();
@@ -230,9 +235,10 @@ void audio_hardware_task(void* arg) {
         } else if (mp3_frame_size == 2 && mp3_frame_data[0] == 0xA5 && mp3_frame_data[1] == 0x5A) {
             mouth_rhythm_finish();
             mouth_stream_enabled = mouth_pcm_active = false;
-            if (mp3_need_start == 0) {
+            if (!discard_held_stream && mp3_need_start == 0) {
                     ESP_LOGW(TAG, "FINISH");
                 audio_hardware_write_player_ctrl(PLAYER_CTRL_WRITE_FINISH);
+                reply_tag_finish();
             } else {
                 ESP_LOGW(TAG, "SKIP END");
             }
@@ -240,23 +246,33 @@ void audio_hardware_task(void* arg) {
             mp3_frame_data = NULL;
             mp3_frame_size = 0;
         } else {
-            if (mp3_frame_data && mp3_frame_size > 1 &&
-                dx130x_mp3_buffer_size > mp3_frame_size - 1) {
+            bool can_send = mp3_frame_data && mp3_frame_size > 1 &&
+                            (discard_held_stream || dx130x_mp3_buffer_size > mp3_frame_size - 1) &&
+                            !(xEventGroupGetBits(hardware_event) & HARDWARE_EVENT_WRITE_RESET);
+            // A restart can reuse an unmuted stream without a fresh start marker.
+            if (can_send) waiting_for_pose = !discard_held_stream && !audio_player_ignore && !reply_tag_ready();
+            if (waiting_for_pose) {
+                d130x_player_idle = 0;
+                player_start_ticks = xTaskGetTickCount();
+            }
+            if (can_send && !waiting_for_pose) {
                 const size_t payload_size = mp3_frame_size - 1;
-                if (audio_player_ignore == 1) {   /* 如果音频忽略锁，则丢弃音频数据 */
+                if (discard_held_stream || audio_player_ignore == 1) {   /* 如果音频忽略锁，则丢弃音频数据 */
                     mouth_rhythm_cancel();
                     mouth_pcm_active = false;
                 }else{
                     if (mp3_need_start == 1) {
                         ESP_LOGW(TAG, "START");
+                        d130x_player_idle = 0;
+                        player_start_ticks = xTaskGetTickCount();
                         audio_hardware_write_player_ctrl(PLAYER_CTRL_START);
+                        gaze_audio_start();
                         mp3_need_start = 0;
                         mouth_stream_enabled = true;
                     }
                     ESP_LOGV(TAG, "mp3 frame data: %d, count: %" PRIu32, mp3_frame_size, count++);
                     const int64_t dispatch_us = esp_timer_get_time();
-                    audio_hardware_write_mp3_data(mp3_frame_data + 1, payload_size);
-                    dx130x_mp3_buffer_size -= payload_size;
+                    // Publish jaw targets before the transport can block.
                     if (mouth_stream_enabled && mp3_frame_data[0]) {
                         if (!mouth_pcm_active) {
                             ESP_LOGI(TAG, "mouth_sync: tracking 16 kHz mono S16 PCM");
@@ -268,6 +284,8 @@ void audio_hardware_task(void* arg) {
                         mouth_rhythm_cancel();  /* Unsupported PCM format: keep audio, not jaw. */
                         mouth_pcm_active = false;
                     }
+                    audio_hardware_write_mp3_data(mp3_frame_data + 1, payload_size);
+                    dx130x_mp3_buffer_size -= payload_size;
                 }
                 vRingbufferReturnItem(rb_mp3_stream, mp3_frame_data);
                 mp3_frame_data = NULL;
@@ -290,10 +308,12 @@ void audio_hardware_task(void* arg) {
             }
             mp3_frame_size = 0;
             mp3_need_start = 1;
+            waiting_for_pose = discard_held_stream = false;
             force_stop_seq++;
             ESP_LOGW(TAG, "FORCE STOP (seq=%" PRIu32 ")", force_stop_seq);
             mouth_rhythm_cancel();
             mouth_stream_enabled = mouth_pcm_active = false;
+            reply_tag_cancel();
             audio_hardware_write_player_ctrl(PLAYER_CTRL_FORCE_STOP);
             xEventGroupClearBits(hardware_event, HARDWARE_EVENT_WRITE_RESET);
             xEventGroupSetBits(hardware_event, HARDWARE_EVENT_WRITE_RESET_DONE);
@@ -306,7 +326,8 @@ void audio_hardware_task(void* arg) {
                 dx130x_mp3_buffer_size = cmd->mp3_buffer_empty_size;
 
                 if (xTaskGetTickCount() - player_start_ticks > pdMS_TO_TICKS(600)) {
-                    d130x_player_idle = cmd->player_status == 0 ? 1 : 0;
+                    d130x_player_idle = cmd->player_status == 0 && !waiting_for_pose;
+                    if (d130x_player_idle) reply_tag_idle();
                 }
                 if (cmd->wakeup_status == 1) {
                     in_chat = 1;
@@ -340,7 +361,7 @@ void audio_hardware_task(void* arg) {
             } else if (uart_frame.cmd == CMD_DOA_REPORT && uart_frame.len > 0) {
                 const int angle = doa_decode(uart_frame.buffer, uart_frame.len);
                 if (angle >= 0) {
-                    doa_report_angle(angle);
+                    doa_report_angle(angle, mouth_stream_enabled && !audio_player_ignore);
                     ESP_LOGI(TAG, "recv doa report: %d", angle);
                 }
             } else if (uart_frame.cmd == CMD_PCM_DATA && uart_frame.len > 0) {
@@ -365,6 +386,11 @@ void audio_hardware_task(void* arg) {
                 ESP_LOGE(TAG, "recv mp3 error");
                 mouth_rhythm_cancel();
                 mouth_stream_enabled = mouth_pcm_active = false;
+                if (waiting_for_pose) {
+                    discard_held_stream = true;
+                    waiting_for_pose = false;
+                }
+                reply_tag_cancel();
                 audio_hardware_write_player_ctrl(PLAYER_CTRL_FORCE_STOP);
                 xEventGroupSetBits(hardware_event, HARDWARE_EVENT_ERROR);
             } else if (uart_frame.cmd == CMD_COMMAND_WORD_DETECT) {
@@ -379,6 +405,11 @@ void audio_hardware_task(void* arg) {
                 ESP_LOGW(TAG, "CMD_PLAYER_STOP");
                 mouth_rhythm_cancel();
                 mouth_stream_enabled = mouth_pcm_active = false;
+                if (waiting_for_pose) {
+                    discard_held_stream = true;
+                    waiting_for_pose = false;
+                }
+                reply_tag_cancel();
                 audio_hardware_write_player_ctrl(PLAYER_CTRL_FORCE_STOP);
 
             } else if (uart_frame.cmd == CMD_FACTORY_TEST_ENG_GET) {
@@ -510,7 +541,7 @@ int audio_hardware_data_read(char* data, int len) {
 int audio_hardware_get_remaining_size() {
     UBaseType_t uxItemsWaiting = 0;
     vRingbufferGetInfo(rb_mp3_stream, NULL, NULL, NULL, NULL, &uxItemsWaiting);
-    return uxItemsWaiting > 1 ? 1024 : 0;
+    return waiting_for_pose || uxItemsWaiting > 1 ? 1024 : 0;
 }
 
 bool audio_hardware_player_idle_confirmed(void) {
@@ -596,6 +627,7 @@ int audio_hardware_get_player_lock() {
 
 void audio_hardware_ignore_player() {
     audio_player_ignore = 1;
+    reply_tag_cancel();
 }
 
 void audio_hardware_unignore_player() {

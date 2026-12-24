@@ -8,10 +8,24 @@
 #define MOUTH_V2 1
 typedef enum { MR_CLOSED = 0, MR_RELAX, MR_OPEN } mr_pose_t;
 
-/* Do not schedule another regular fade before the previous one can finish. */
+typedef enum { SOUND_NONE, SOUND_RISE, SOUND_STRONG, SOUND_CLUSTER } sound_event_t;
+typedef struct {
+    mr_pose_t pose;
+    sound_event_t event;
+    uint32_t generation;
+} face_audio_t;
+
+bool mouth_rhythm_poll(int64_t now_us, uint32_t *revision, mr_pose_t *pose, bool *urgent,
+                       face_audio_t *face);
+
+/* A new onset can interrupt a closing fade, including a previous stream's stop. */
+static inline bool mr_can_move(mr_pose_t pose, bool urgent, int64_t now, int64_t ready)
+{
+    return urgent || pose == MR_OPEN || now >= ready;
+}
 static inline int mr_move_ms(mr_pose_t pose)
 {
-    return pose == MR_OPEN ? 110 : pose == MR_RELAX ? 100 : 120;
+    return pose == MR_CLOSED ? 80 : 70;
 }
 
 /* Producer: audio_hardware_task only. Consumer: ServoCtrl only. */

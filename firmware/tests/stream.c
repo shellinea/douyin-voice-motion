@@ -53,7 +53,7 @@ int esp_http_client_read(void*c,char*b,int n){
  pos+=n;return n;
 }
 void cias_uart_set_ota_flag(bool f){started++;}
-bool cias_ota_data_start(uint32_t n,uint8_t*v){assert(n==1995795&&v[0]==2&&!v[1]&&v[2]==2);return true;}
+bool cias_ota_data_start(uint32_t n,uint8_t*v){assert(n==1995795&&v[0]==2&&!v[1]&&v[2]==3);return true;}
 void cias_ota_data_transport(uint8_t*b,uint16_t n,uint16_t id){
  current=id;num++;assert(n==(id==487?1043:4096));assert(!memcmp(image+32768+id*4096,b,n));
 }
@@ -68,6 +68,7 @@ bool cias_ota_recv_ack(int t,int type,uint8_t*a){
 bool cias_ota_finish(void){ended++;return mode!=9;}
 #include "stream-under-test.inc"
 int main(int argc,char**argv){
+ assert(argc==3);
  FILE*f=fopen(argv[1],"rb");assert(f&&fread(image,1,sizeof image,f)==sizeof image);fclose(f);
  assert(!BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,NULL,0));
  for(mode=0;mode<10;mode++){
@@ -81,5 +82,11 @@ int main(int argc,char**argv){
  if(mode==9)assert(ended==1);
  printf("case %u: %u packets, %u opens PASS\n",mode,num,opens);
  }
+ // A cached 2.0.2 response has the same length but a different first packet.
+ f=fopen(argv[2],"rb");assert(f&&fread(image,1,sizeof image,f)==sizeof image);fclose(f);
+ mode=opens=num=started=ended=0;
+ assert(!cias_ota_start_update_from_url("https://example.invalid"));
+ assert(!live&&!started&&!num&&!ended);
+ puts("cached 2.0.2 rejected before UART switch PASS");
  return 0;
 }

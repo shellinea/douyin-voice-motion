@@ -1,9 +1,7 @@
+#include "reply_tag.h"
 /*--------------------------------------------------*/
 /* runing_motor.c */
 #include "runing_motor.h"
-#include "listen_rhythm.h"
-#include "brow_rhythm.h"
-#include "esp_timer.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +9,31 @@
 #include "esp_random.h"
 #include "esp_log.h"
 #include "stdbool.h"
+
+static unsigned queued_expressions;
+static QueueHandle_t action_queue;
+static bool action_active;
+static bool action_cancel;
+
+// Called from task context. Clear old commands immediately so a new round
+// cannot resurrect them. Only motor_task changes the running command.
+void qmsd_motor_interrupt_action(void)
+{
+    if (action_queue && uxQueueMessagesWaiting(action_queue)) xQueueReset(action_queue);
+    if (__atomic_load_n(&action_active, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&action_cancel, true, __ATOMIC_RELEASE);
+}
+
+bool qmsd_motor_action_protected(void)
+{
+    return (action_queue && uxQueueMessagesWaiting(action_queue)) ||
+           (__atomic_load_n(&action_active, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&action_cancel, __ATOMIC_ACQUIRE));
+}
+
+bool qmsd_motor_expression_pending(void) {
+    return __atomic_load_n(&queued_expressions, __ATOMIC_ACQUIRE) != 0;
+}
 
 #define MOTOR_QUEUE_SIZE 16
 #define UPDATE_INTERVAL_MS 30
@@ -33,13 +56,6 @@ typedef struct {
     } expression;
 
     struct {
-        uint32_t servo2_last;        /* 2号舵机最后操作时间 */
-        uint32_t servo2_interval;    /* 2号舵机操作间隔 */
-        uint32_t servo3_4_last;      /* 3、4号舵机最后操作时间 */
-        uint32_t servo3_4_interval;  /* 3、4号舵机操作间隔 */
-    } player;
-
-    struct {
         uint32_t servo1_last;      /* 舵机1最后操作时间 */
         uint32_t servo1_interval;  /* 当前间隔（毫秒） */
         uint32_t servo2_last;      /* 舵机2最后操作时间 */
@@ -59,18 +75,7 @@ static QueueHandle_t motor_queue = NULL;    /* 电机队列 */
 static const struct {
     const char* name;
     void (*action)(void);
-} expression_map[] = {{"Happy", servo_Happy_sequence},
-                      {"Surprised", servo_surprised_sequence},
-                      {"Angry", servo_Embarrassed_sequence},
-                      {"Aggrieved", servo_Frustrated_sequence},
-                      {"Sleepy", servo_Tired_action},
-                      {"Disdain", servo_Disdainful_sequence},
-                      {"Cute", servo_Cute_action},
-                      {"Quirky", servo_Quirky_action},
-                      {"Confident", servo_Confident_action},
-                      {"GradualOpenEyes", servo_GradualOpenEyes_action},
-                      {"Peek", servo_Peek_action},
-
+} expression_map[] = {
                       {"张开嘴巴", servo_open_mouth_action},
                       {"闭上嘴巴", servo_close_mouth_action},
                       {"翻个白眼", servo_flip_eye_action},
@@ -86,55 +91,16 @@ static const struct {
 
 /* 私有函数 */
 static void process_command(const MotorCommand* cmd);           /* 处理命令 */
-static void update_player_mode(void);                           /* 说话状态更新 */
 static void update_silent_mode(void);                           /* 静默状态更新 */
 static void update_common_servos(void);                         /* 空闲状态更新 */
 static void motor_task(void* arg);                              /* 电机任务 */
 static const char* motor_state_to_string(MotorState state);     /* 状态名称映射函数 */
 
-static uint16_t get_player_servo3_4_interval(void);             /* 说话状态3、4号舵机间隔 */
-static uint16_t get_player_servo2_interval(void);               /* 说话状态2号舵机间隔 */
 static uint16_t get_silent_servo1_interval(void);               /* 静默状态1号舵机间隔 */
 static uint16_t get_silent_servo2_interval(void);               /* 静默状态2号舵机间隔 */
 static uint16_t get_silent_eye_interval(void);                  /* 静默状态眼球间隔 */
 static uint16_t get_silent_servo5_interval(void);               /* 静默状态5号舵机间隔 */
 
-static uint16_t get_player_servo2_interval(void)
-{
-    // 生成0-99范围的随机数（包含100个可能值）
-    uint8_t rand_val = rand() % 100; 
-    // 加权判断（避免浮点运算）
-    if(rand_val <= 20) {        
-        return 1000;
-    } else if(rand_val <= 40) { 
-        return 1500; 
-    } else if(rand_val <= 60) { 
-        return 2000; 
-    } else if(rand_val <= 80) { 
-        return 2500; 
-    } else if(rand_val <= 100) { 
-        return 3000; 
-    }
-    return 1000;
-}
-static uint16_t get_player_servo3_4_interval(void)
-{
-    // 生成0-99范围的随机数（包含100个可能值）
-    uint8_t rand_val = rand() % 100; 
-    // 加权判断（避免浮点运算）
-    if(rand_val <= 20) {        
-        return 2000;
-    } else if(rand_val <= 40) { 
-        return 2500; 
-    } else if(rand_val <= 60) { 
-        return 3000; 
-    } else if(rand_val <= 80) { 
-        return 3500; 
-    } else if(rand_val <= 100) { 
-        return 4000; 
-    }
-    return 2000;
-}
 static uint16_t get_silent_servo1_interval(void)
 {
     // 生成0-99范围的随机数（包含100个可能值）
@@ -232,11 +198,56 @@ void qmsd_runing_motor_init(void) {
     motor_ctrl.lock_status = false;
     motor_ctrl.state_finished = false;
     motor_queue = xQueueCreate(MOTOR_QUEUE_SIZE, sizeof(MotorCommand));
+    action_queue = xQueueCreate(MOTOR_QUEUE_SIZE, sizeof(MotorCommand));
+    configASSERT(action_queue);
     xTaskCreate(motor_task, "motor_ctrl", 4096, NULL, 10, NULL);
     srand(xTaskGetTickCount());
 }
 
+// Only the motor task removes actions. Keep the current command intact
+// when discarding a state change that raced with an action request.
+static bool motor_next_command(MotorCommand *current, bool posing)
+{
+    // Consume interruption before accepting any new action. Never send a
+    // reset over a power-off sequence or over a newly acquired DOA angle.
+    if (__atomic_exchange_n(&action_cancel, false, __ATOMIC_ACQ_REL) &&
+        __atomic_exchange_n(&action_active, false, __ATOMIC_ACQ_REL) &&
+        !motor_ctrl.lock_status) {
+        if (posing && !standalone_tag_name(current->data.expr_name))
+            reset_All_sequence_for_transition_time(TAG_RESET_MS);
+        *current = (MotorCommand){.type=CMD_SET_STATE, .data.state=MOTOR_STATE_SILENT_ING};
+        return true;
+    }
+    MotorCommand incoming;
+    bool protected = qmsd_motor_action_protected();
+    if (xQueueReceive(motor_queue, &incoming, posing || protected ? 0 : pdMS_TO_TICKS(UPDATE_INTERVAL_MS)) == pdPASS) {
+        bool emergency = incoming.type == CMD_RESET_ALL ||
+            (incoming.type == CMD_SET_STATE && (incoming.data.state == MOTOR_STATE_TURN_OFF ||
+             incoming.data.state == MOTOR_STATE_TURN_ON || incoming.data.state == MOTOR_STATE_RESET_ALL_MOTOR));
+        if (emergency) {
+            xQueueReset(action_queue);
+            __atomic_store_n(&action_active, false, __ATOMIC_RELEASE);
+        }
+        if (emergency || (!__atomic_load_n(&action_active, __ATOMIC_ACQUIRE) &&
+                          !qmsd_motor_action_protected())) {
+            *current = incoming;
+            return true;
+        }
+        if (incoming.type == CMD_SET_EXPRESSION)
+            __atomic_sub_fetch(&queued_expressions, 1, __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&action_active, __ATOMIC_ACQUIRE) ||
+        motor_ctrl.lock_status || !uxQueueMessagesWaiting(action_queue)) return false;
+    // Publish ownership before removing the last queued item.
+    __atomic_store_n(&action_active, true, __ATOMIC_RELEASE);
+    if (xQueueReceive(action_queue, current, 0) == pdPASS) return true;
+    __atomic_store_n(&action_active, false, __ATOMIC_RELEASE);
+    return false;
+}
+
 static void motor_task(void* arg) {
+    bool resetting = false;
+    uint32_t reset_ms = 0;
     MotorCommand cmd = {0};
 
     while (1) {
@@ -251,14 +262,19 @@ static void motor_task(void* arg) {
         }
 
         /* 接收命令,30ms */
-        if (xQueueReceive(motor_queue, &cmd, pdMS_TO_TICKS(UPDATE_INTERVAL_MS)) == pdPASS) {
-            process_command(&cmd);  //处理命令  一个消息过来，只会执行一次 状态机已在函数内处理
+        bool posing = motor_ctrl.current_state == MOTOR_STATE_EXPRESSION && motor_ctrl.expression.is_start;
+        if (motor_next_command(&cmd, posing)) {
+            resetting = false;
+            reset_ms = TAG_RESET_MS;
+            process_command(&cmd);
+            if (cmd.type == CMD_SET_EXPRESSION && !__atomic_load_n(&action_active, __ATOMIC_ACQUIRE))
+                __atomic_sub_fetch(&queued_expressions, 1, __ATOMIC_RELEASE);  //处理命令  一个消息过来，只会执行一次 状态机已在函数内处理
         }
 
         /* 根据当前状态执行相应动作 */
         switch (motor_ctrl.current_state) {
             case MOTOR_STATE_PLAYER_ING:    /* 说话中（有声音输出） */
-                update_player_mode();
+                /* ServoCtrl derives all playback motion from due PCM poses. */
                 break;
             case MOTOR_STATE_SILENT_ING:    /* 静默中（无声音输出） */
                 update_silent_mode();
@@ -328,12 +344,21 @@ static void motor_task(void* arg) {
                 if (!motor_ctrl.expression.is_start && doa_defer_expression()) break;
                 if(motor_ctrl.expression.is_start == false)
                 {
-                    bool is_found = false;
+                    tag_plan_t pose = face_plan(cmd.data.expr_name, true);
+                    bool is_found = pose.pending;
+                    if (is_found) {
+                        motor_ctrl.expression.duration = tag_duration_ms(pose);
+                        reset_ms = pose.reset;
+                        standalone_pose_set(pose);
+                        ESP_LOGW(TAG, "pose %s variant=%u strength=%u speed=%u hold=%u duration=%u", cmd.data.expr_name,
+                                 pose.variant, pose.strength, pose.speed, pose.hold, pose.duration);
+                    }
                     /* 遍历表情映射表 */
-                    for (size_t i = 0; i < sizeof(expression_map) / sizeof(expression_map[0]); i++) {
+                    for (size_t i = 0; !is_found && i < sizeof(expression_map) / sizeof(expression_map[0]); i++) {
                         if (strcmp(cmd.data.expr_name, expression_map[i].name) == 0) {
                             motor_ctrl.expression.index = i;    // 设置表情索引
                             motor_ctrl.expression.duration = cmd.data.duration_ms;    // 设置表情持续时间
+                            ESP_LOGW(TAG, "expression execute index=%u", (unsigned)i);
                             expression_map[i].action();
                             is_found = true;
                             break;
@@ -342,6 +367,7 @@ static void motor_task(void* arg) {
                     if (!is_found) {    // 如果表情不存在，设置错误状态
                         ESP_LOGE(TAG, "Expression not found: %s", cmd.data.expr_name);
                         motor_ctrl.current_state = MOTOR_STATE_ERROR;
+                        __atomic_store_n(&action_active, false, __ATOMIC_RELEASE);
                     }
                     motor_ctrl.expression.is_start = true;    /* 设置表情开始执行 */
                     motor_ctrl.state_finished = true;  // 标记状态已执行
@@ -349,14 +375,30 @@ static void motor_task(void* arg) {
                 }
                 /* 表情持续时间到后，复位舵机 */
                 if ((xTaskGetTickCount() - motor_ctrl.state_entry_tick) * portTICK_PERIOD_MS >= motor_ctrl.expression.duration) {
-                    extern uint16_t expression_transition_time;
-                    reset_All_sequence_for_transition_time(expression_transition_time);    // 还原所有舵机
+                    if (!resetting) {
+                        if (standalone_tag_name(cmd.data.expr_name))
+                            standalone_pose_set((tag_plan_t){0});
+                        else
+                            reset_All_sequence_for_transition_time(reset_ms);
+                        if (__atomic_load_n(&action_active, __ATOMIC_ACQUIRE)) {
+                            // ServoCtrl consumes one of five reset messages per 10 ms.
+                            resetting = true;
+                            motor_ctrl.state_entry_tick = xTaskGetTickCount();
+                            motor_ctrl.expression.duration = reset_ms + 60;
+                            break;
+                        }
+                    }
                     motor_ctrl.state_finished = false;  // 重置状态已执行标志
                     // 表情结束，状态由外部逻辑控制
                     motor_ctrl.previous_state = motor_ctrl.current_state;
                     motor_ctrl.current_state = MOTOR_STATE_IDLE;
                     motor_ctrl.state_changed = false;  // 重置状态变化标志
-                    motor_ctrl.expression.is_start = false;    /* 设置表情未开始执行 */
+                    motor_ctrl.expression.is_start = false;
+                    if (resetting) {
+                        ESP_LOGI(TAG, "Action complete: %s", cmd.data.expr_name);
+                        __atomic_store_n(&action_active, false, __ATOMIC_RELEASE);
+                        resetting = false;
+                    }
                 }
                 break;
             
@@ -380,6 +422,8 @@ static void motor_task(void* arg) {
         /* 根据当前状态，延迟150ms或100ms;说话状态延迟150ms，其他状态延迟100ms */
         if (motor_ctrl.current_state == MOTOR_STATE_PLAYER_ING) {
             vTaskDelay(pdMS_TO_TICKS(140));
+        } else if (motor_ctrl.current_state == MOTOR_STATE_EXPRESSION && motor_ctrl.expression.is_start) {
+            vTaskDelay(pdMS_TO_TICKS(10));
         } else {
             vTaskDelay(pdMS_TO_TICKS(100));
         }
@@ -388,6 +432,12 @@ static void motor_task(void* arg) {
 
 static void process_command(const MotorCommand* cmd) 
 {
+    if (motor_ctrl.current_state == MOTOR_STATE_EXPRESSION) {
+        ESP_LOGW(TAG, "Expression interrupted: command=%d elapsed_ms=%lu", (int)cmd->type,
+                 motor_ctrl.expression.is_start ?
+                 (unsigned long)((xTaskGetTickCount() - motor_ctrl.state_entry_tick) * portTICK_PERIOD_MS) : 0UL);
+        standalone_pose_set((tag_plan_t){0});
+    }
     motor_ctrl.previous_state = motor_ctrl.current_state;  //记录上一次状态
     motor_ctrl.state_changed = false;  // 重置状态变化标志
     motor_ctrl.state_finished = false;  // 标记状态未执行
@@ -415,32 +465,6 @@ static void process_command(const MotorCommand* cmd)
 
 
 
-
-
-// 说话状态
-static void update_player_mode(void) 
-{
-    uint32_t now = xTaskGetTickCount();
-
-    /* 1号舵机由播放 PCM 的张口、收小和静音闭合驱动，ServoCtrl 独占执行。 */
-
-    /*--------- 3/4号舵机眼球控制 ---------*/
-    if ((now - motor_ctrl.player.servo3_4_last) * portTICK_PERIOD_MS >= motor_ctrl.player.servo3_4_interval) 
-    {
-        execute_L_R_eye_action();  // ServoCtrl arbitrates against the actual DOA interval.
-        motor_ctrl.player.servo3_4_last = now;
-        motor_ctrl.player.servo3_4_interval = get_player_servo3_4_interval();
-    }
-
-    /* 2号舵机随机间隔 */
-    if ((now - motor_ctrl.player.servo2_last) * portTICK_PERIOD_MS >= motor_ctrl.player.servo2_interval) {
-        servo2_speech_action();
-        motor_ctrl.player.servo2_last = now;
-        motor_ctrl.player.servo2_interval = get_player_servo2_interval();
-    }
-
-    /* 5号舵机说话时由 ServoCtrl 按 PCM 重音、停顿驱动，静默仍用随机动作。 */
-}
 
 
 /* 静默模式更新函数 */
@@ -478,11 +502,7 @@ static void update_silent_mode(void)
     }
 
     /*--------- 5号舵机常规动作 ---------*/
-    /* Let a final speech blink reopen before scheduling a random idle gesture. */
-    if (listen_active() || brow_owns_tail(esp_timer_get_time())) {
-        motor_ctrl.silent.servo5_last = current_ms;
-        if (!motor_ctrl.silent.servo5_interval) motor_ctrl.silent.servo5_interval = 2000;
-    } else if (current_ms - motor_ctrl.silent.servo5_last >= motor_ctrl.silent.servo5_interval) {
+    if (current_ms - motor_ctrl.silent.servo5_last >= motor_ctrl.silent.servo5_interval) {
         servo5_action();
         motor_ctrl.silent.servo5_last = current_ms;
         motor_ctrl.silent.servo5_interval = get_silent_servo5_interval();
@@ -520,26 +540,36 @@ MotorState qmsd_motor_get_state(void) {
     return motor_ctrl.current_state;
 }
 
-/* 设置表情(1000-3000ms随机) */
+bool qmsd_motor_queue_action(const char *name, uint32_t duration_ms)
+{
+    if (!action_queue || motor_ctrl.lock_status || !name) return false;
+    MotorCommand cmd = {.type = CMD_SET_EXPRESSION};
+    strlcpy(cmd.data.expr_name, name, sizeof(cmd.data.expr_name));
+    cmd.data.duration_ms = duration_ms;
+    return xQueueSend(action_queue, &cmd, 0) == pdPASS;
+}
+
+/* Profile poses select their own dwell on execution. */
 void qmsd_motor_set_expression(const char* expr_name, uint32_t duration_ms) {
+    if (qmsd_motor_action_protected()) return;
     if(motor_ctrl.lock_status == true) {
         return;
     }
     MotorCommand cmd = {0};
     cmd.type = CMD_SET_EXPRESSION;
-    if(duration_ms == 0) {
+    if(duration_ms == 0 && !standalone_tag_name(expr_name)) {
         duration_ms = 1000 + (rand() % 2000);
-    }else{
-
     }
     
     cmd.data.duration_ms = duration_ms;
 
     ESP_LOGI(TAG, "set expression: %s, duration: %"PRId32, expr_name, cmd.data.duration_ms);
-    memcpy(cmd.data.expr_name, expr_name, sizeof(cmd.data.expr_name));
+    strlcpy(cmd.data.expr_name, expr_name, sizeof(cmd.data.expr_name));
+    __atomic_add_fetch(&queued_expressions, 1, __ATOMIC_RELEASE);
 
     if(xQueueSend(motor_queue, &cmd, portMAX_DELAY) != pdPASS)
     {
+        __atomic_sub_fetch(&queued_expressions, 1, __ATOMIC_RELEASE);
         ESP_LOGE(TAG, "motor_queue send failed: %d, %s", __LINE__, __func__);
     }
 }

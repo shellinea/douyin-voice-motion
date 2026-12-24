@@ -391,7 +391,7 @@ void servo2_speech_action(void)
         {target_pulse, transition_time_target, hold_time, "TargetMove"},
     };
     // 启动连续动作序列（执行完自动停止）
-    start_servo_sequence(2, steps_servo2, 2, 0, true, 1);
+    start_corner_ambient(steps_servo2);
 }
 
 // 2号舵机 无声音输出时
@@ -405,7 +405,7 @@ void servo2_silent_action(void)
         {1100, transition_time_reset, 50, "ResetPos"},
         {target_pulse, transition_time_target, 0, "TargetMove"},
     };
-    start_servo_sequence(2, steps_servo2, 2, 0, true, 1);
+    start_corner_ambient(steps_servo2);
 }
 
 // 随机脉冲值，眼球上转动
@@ -824,7 +824,7 @@ void servo5_action(void)
     servo5_step[1].hold_time = 0;
 
     // 启动连续动作序列（执行完自动停止）
-    start_eye_sequence(5, servo5_step, EYE_AMBIENT);
+    start_brow_ambient(servo5_step);
 }
 
 /**
